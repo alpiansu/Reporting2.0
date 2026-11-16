@@ -35,7 +35,7 @@
         </button>
 
         <button
-          v-if="isSuperAdmin"
+          v-if="canEdit"
           type="button"
           class="btn-header-primary"
           @click="openAddStoreDialog"
@@ -518,7 +518,7 @@
             <span>Reset Pencarian</span>
           </button>
           <button
-            v-if="isSuperAdmin"
+            v-if="canEdit"
             type="button"
             class="btn-header-primary"
             @click="openAddStoreDialog"

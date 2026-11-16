@@ -38,8 +38,8 @@ router.post("/monitoring/sync", authenticateJWT, authorizeRole(["admin", "supera
 // Get store by ID
 router.get("/:id", authenticateJWT, getStoreById);
 
-// Create a new store (Superadmin only)
-router.post("/", authenticateJWT, authorizeRole("superadmin"), createStore);
+// Create a new store (Admin & Superadmin)
+router.post("/", authenticateJWT, authorizeRole(["admin", "superadmin"]), createStore);
 
 // Upload TOKOMAIN.ini snapshot (any authenticated user - store PC client)
 router.post("/upload-tokomain", authenticateJWT, uploadIni, handleMulterError, uploadTokomain);

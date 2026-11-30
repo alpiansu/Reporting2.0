@@ -4,13 +4,13 @@
     <div class="tab-toolbar">
       <div class="toolbar-left">
         <Button icon="pi pi-bolt" label="Init Semua" class="p-button-warning p-button-sm"
-          :loading="initLoading" :disabled="!periode" @click="handleInit"
-          v-tooltip.top="'Generate skeleton record & otomatis cek sisa storage SSH server Linux'" />
-        <Button icon="pi pi-server" label="Cek SSH Linux" class="p-button-help p-button-sm"
-          :loading="batchLoading" :disabled="!periode || loading" @click="handleBatchSsh"
-          v-tooltip.top="'Cek sisa storage via SSH otomatis untuk semua cabang Linux'" />
+          :loading="initLoading" :disabled="!periode || isBusy" @click="handleInit"
+          v-tooltip.top="'Generate skeleton record & otomatis cek sisa storage SSH server'" />
+        <Button icon="pi pi-server" label="Cek Semua SSH" class="p-button-help p-button-sm"
+          :loading="batchLoading" :disabled="!periode || isBusy" @click="handleBatchSsh"
+          v-tooltip.top="'Cek sisa storage via SSH otomatis untuk semua cabang (Linux & Windows)'" />
         <Button icon="pi pi-plus" label="Tambah" class="p-button-primary p-button-sm"
-          :disabled="!periode" @click="openDialog(null)" />
+          :disabled="!periode || isBusy" @click="openDialog(null)" />
       </div>
 
       <div class="toolbar-right">
@@ -62,7 +62,7 @@
       </div>
     </div>
 
-    <DataTable :value="filteredRows" :loading="loading" class="ceklist-table" stripedRows
+    <DataTable :value="filteredRows" :loading="loading || isBusy" class="ceklist-table" stripedRows
       responsiveLayout="scroll" :rowClass="rowClass">
       <template #empty>
         <div class="table-empty">
@@ -164,15 +164,18 @@
       <Column header="Aksi" headerStyle="width:15%; min-width:125px; text-align:center" style="width:15%; min-width:125px; text-align:center">
         <template #body="{ data }">
           <div class="row-actions justify-content-center">
-            <Button v-if="isLinux(data)" icon="pi pi-server" class="p-button-text p-button-sm p-button-success"
+            <Button v-if="canCheckSsh(data)" icon="pi pi-server" class="p-button-text p-button-sm p-button-success"
               :loading="checkingKdcab === data.KDCAB"
-              v-tooltip.top="'Cek Storage SSH'" @click="openSshDialog(data)" />
+              :disabled="isBusy"
+              v-tooltip.top="isBusy ? 'Sedang ada proses berjalan' : 'Cek Storage SSH'" @click="openSshDialog(data)" />
             <Button v-else icon="pi pi-server" class="p-button-text p-button-sm p-button-secondary opacity-30 cursor-not-allowed"
-              disabled v-tooltip.top="'Khusus Linux'" />
+              disabled v-tooltip.top="'Server tidak menggunakan SSH'" />
             <Button icon="pi pi-pencil" class="p-button-text p-button-sm p-button-info"
-              v-tooltip.top="'Edit'" @click="openDialog(data)" />
+              :disabled="isBusy"
+              v-tooltip.top="isBusy ? 'Sedang ada proses berjalan' : 'Edit'" @click="openDialog(data)" />
             <Button icon="pi pi-trash" class="p-button-text p-button-sm p-button-danger"
-              v-tooltip.top="'Hapus'" @click="$emit('delete', data)" />
+              :disabled="isBusy"
+              v-tooltip.top="isBusy ? 'Sedang ada proses berjalan' : 'Hapus'" @click="$emit('delete', data)" />
           </div>
         </template>
       </Column>
@@ -284,16 +287,16 @@
         <!-- Target Mount Path configuration -->
         <div class="form-field mb-3">
           <label class="block font-medium mb-1">
-            Target Mount Path / Partisi
+            Target Mount Path / Drive
             <span class="text-color-secondary font-normal text-xs">(Dapat diubah dinamis)</span>
           </label>
           <div class="flex gap-2">
-            <InputText v-model="sshTarget.path" placeholder="Default / auto-detect (cth: /home atau /)" class="flex-1" />
-            <Button icon="pi pi-search" label="Deteksi Mount" class="p-button-outlined p-button-secondary p-button-sm"
-              :loading="detectingMounts" @click="handleDetectMounts" v-tooltip.top="'Ambil daftar mount point langsung dari server via SSH'" />
+            <InputText v-model="sshTarget.path" :disabled="sshChecking || detectingMounts" :placeholder="sshTarget.os === 'WINDOWS' ? 'Default D: atau drive lain (cth: C:)' : 'Default / auto-detect (cth: /home atau /)'" class="flex-1" />
+            <Button icon="pi pi-search" :label="sshTarget.os === 'WINDOWS' ? 'Deteksi Drive' : 'Deteksi Mount'" class="p-button-outlined p-button-secondary p-button-sm"
+              :loading="detectingMounts" :disabled="sshChecking || detectingMounts" @click="handleDetectMounts" v-tooltip.top="'Ambil daftar drive/partisi langsung dari server via SSH'" />
           </div>
           <small class="text-color-secondary block mt-1">
-            Bila dikosongkan, sistem otomatis menggunakan target dari panduan atau partisi utama (/home / /).
+            {{ sshTarget.os === 'WINDOWS' ? 'Bila dikosongkan, sistem otomatis menggunakan target dari panduan atau drive D:.' : 'Bila dikosongkan, sistem otomatis menggunakan target dari panduan atau partisi utama (/home / /).' }}
           </small>
         </div>
 
@@ -337,16 +340,16 @@
       </div>
 
       <template #footer>
-        <Button label="Tutup" icon="pi pi-times" class="p-button-text" @click="sshDlgVisible = false" />
+        <Button label="Tutup" icon="pi pi-times" class="p-button-text" :disabled="sshChecking || detectingMounts" @click="sshDlgVisible = false" />
         <Button label="Cek Sekarang & Simpan" icon="pi pi-server" class="p-button-success"
-          :loading="sshChecking" @click="executeSingleSsh" />
+          :loading="sshChecking" :disabled="sshChecking || detectingMounts" @click="executeSingleSsh" />
       </template>
     </Dialog>
   </div>
 </template>
 
 <script setup>
-import { ref, reactive, computed } from 'vue';
+import { ref, reactive, computed, watch } from 'vue';
 import { useToast } from 'primevue/usetoast';
 import ImagePreviewDialog from '@/components/common/ImagePreviewDialog.vue';
 import PanduanCard from './PanduanCard.vue';
@@ -370,7 +373,7 @@ const props = defineProps({
   cabangs:   { type: Array,  default: () => [] },
   onRefresh: { type: Function, default: null },
 });
-const emit = defineEmits(['delete', 'refresh']);
+const emit = defineEmits(['delete', 'refresh', 'busy-change']);
 
 const toast = useToast();
 const saving = ref(false);
@@ -488,12 +491,28 @@ const detectingMounts = ref(false);
 const detectedMounts = ref([]);
 const sshCheckResult = ref(null);
 
+const isBusy = computed(() =>
+  Boolean(
+    batchLoading.value ||
+    initLoading.value ||
+    checkingKdcab.value ||
+    sshChecking.value ||
+    detectingMounts.value ||
+    saving.value ||
+    uploading.value ||
+    props.loading
+  )
+);
+
+watch(isBusy, (val) => emit('busy-change', val));
+
 const sshTarget = reactive({
   kdcab: '',
   ip: '',
   user: '',
   hddCheck: '',
   path: '',
+  os: 'LINUX',
 });
 
 
@@ -641,21 +660,36 @@ function isLinux(data) {
   if (!data) return false;
   const p = props.panduan[data.KDCAB];
   const pOs = String(p?.OS || '').toUpperCase();
-  const pRemote = String(p?.REMOTE_BULANAN || '').toUpperCase();
   const dataOs = String(data.OS || '').toUpperCase();
-  return dataOs === 'LINUX' || pOs === 'LINUX' || pRemote === 'SSH';
+  return dataOs === 'LINUX' || pOs === 'LINUX';
+}
+
+function canCheckSsh(data) {
+  if (!data) return false;
+  const p = props.panduan[data.KDCAB];
+  const pRemote = String(p?.REMOTE_BULANAN || '').toUpperCase();
+  const pOs = String(p?.OS || '').toUpperCase();
+  const dataOs = String(data.OS || '').toUpperCase();
+  return pRemote.includes('SSH') || pOs === 'LINUX' || dataOs === 'LINUX';
 }
 
 function openSshDialog(data) {
   const p = props.panduan[data.KDCAB] || {};
+  const isWin = String(p.OS || data.OS || '').toUpperCase() === 'WINDOWS';
   sshTarget.kdcab = data.KDCAB;
   sshTarget.ip = data.IP || p.IP_BULANAN || '';
-  sshTarget.user = p.USER_BULANAN || 'root';
+  sshTarget.user = p.USER_BULANAN || (isWin ? 'sshmonitor' : 'root');
   sshTarget.hddCheck = p.HDD_CHECK || '';
+  sshTarget.os = isWin ? 'WINDOWS' : 'LINUX';
 
-  // Extract default target path from panduan HDD_CHECK if present
-  const match = (p.HDD_CHECK || '').match(/(?:df\s+(?:-[a-zA-Z]+\s+)?|partisi\s+)([\/\w\-_]+)/i);
-  sshTarget.path = match ? match[1] : '';
+  if (isWin) {
+    const match = (p.HDD_CHECK || '').match(/([a-zA-Z]:)/);
+    sshTarget.path = match ? match[1].toUpperCase() : 'D:';
+  } else {
+    // Extract default target path from panduan HDD_CHECK if present
+    const match = (p.HDD_CHECK || '').match(/(?:df\s+(?:-[a-zA-Z]+\s+)?|partisi\s+)([\/\w\-_]+)/i);
+    sshTarget.path = match ? match[1] : '';
+  }
 
   detectedMounts.value = [];
   sshCheckResult.value = null;
@@ -669,9 +703,9 @@ async function handleDetectMounts() {
     const res = await api.listSshMounts(sshTarget.kdcab);
     detectedMounts.value = res.mounts || [];
     if (detectedMounts.value.length === 0) {
-      toast.add({ severity: 'warn', summary: 'Deteksi Mount', detail: 'Tidak ada mount point terdeteksi', life: 3000 });
+      toast.add({ severity: 'warn', summary: 'Deteksi Mount', detail: 'Tidak ada mount point/drive terdeteksi', life: 3000 });
     } else {
-      toast.add({ severity: 'info', summary: 'Deteksi Mount', detail: `Ditemukan ${detectedMounts.value.length} mount point di server`, life: 3000 });
+      toast.add({ severity: 'info', summary: 'Deteksi Mount', detail: `Ditemukan ${detectedMounts.value.length} mount point/drive di server`, life: 3000 });
     }
   } catch (err) {
     toast.add({ severity: 'error', summary: 'Deteksi Gagal', detail: err.message, life: 4000 });
@@ -713,25 +747,28 @@ async function executeSingleSsh() {
 async function handleBatchSsh() {
   if (!props.periode) return;
   const proceed = window.confirm(
-    `Jalankan pengecekan sisa storage via SSH untuk semua cabang Linux pada periode ${props.periode}?`
+    `Jalankan pengecekan sisa storage via SSH untuk semua cabang (Linux & Windows) pada periode ${props.periode}?`
   );
   if (!proceed) return;
   batchLoading.value = true;
   try {
     const res = await api.checkBatchSshStorage(props.periode);
-    const s = res.summary || { total: 0, success: 0, failed: 0 };
-    if (s.failed === 0) {
+    const s = res.summary || res || { total: 0, success: 0, failed: 0 };
+    const successCount = s.successCount ?? s.success ?? 0;
+    const failedCount = s.failedCount ?? s.failed ?? 0;
+    const totalCount = s.total ?? 0;
+    if (failedCount === 0) {
       toast.add({
         severity: 'success',
         summary: 'Batch SSH Sukses',
-        detail: `Semua ${s.success} cabang Linux berhasil dicek dan diupdate ke DB`,
+        detail: `Semua ${successCount} cabang berhasil dicek dan diupdate ke DB`,
         life: 4000,
       });
     } else {
       toast.add({
         severity: 'warn',
         summary: 'Batch SSH Selesai',
-        detail: `${s.success} berhasil, ${s.failed} gagal dari total ${s.total} cabang`,
+        detail: `${successCount} berhasil, ${failedCount} gagal dari total ${totalCount} cabang`,
         life: 5000,
       });
     }

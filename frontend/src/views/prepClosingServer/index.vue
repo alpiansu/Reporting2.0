@@ -23,7 +23,7 @@
           label="Muat Data"
           class="p-button-primary p-button-sm action-btn"
           :loading="loading"
-          :disabled="!filters.periode"
+          :disabled="!filters.periode || isTabBusy"
           @click="handleLoadAll"
         />
         <Button
@@ -31,7 +31,7 @@
           label="Export Excel"
           class="p-button-success p-button-sm action-btn"
           :loading="exporting"
-          :disabled="!filters.periode"
+          :disabled="!filters.periode || isTabBusy"
           @click="handleExport"
         />
       </div>
@@ -52,6 +52,7 @@
               class="w-full filter-input"
               filter
               filter-placeholder="Cari cabang..."
+              :disabled="loading || isTabBusy"
               @change="handleLoadAll"
             />
           </div>
@@ -65,6 +66,7 @@
               :maxDate="today"
               showIcon
               class="w-full filter-input"
+              :disabled="loading || isTabBusy"
               @date-select="onPeriodeChange"
             />
           </div>
@@ -114,6 +116,7 @@
             :panduan="panduanMap"
             :cabangs="cabangs"
             :on-refresh="loadAll"
+            @busy-change="(val) => (isTabBusy = val)"
             @refresh="loadAll"
             @delete="(row) => askDelete('hdd', row)" />
         </TabPanel>
@@ -221,6 +224,7 @@ const cabangStore = useCabangStore();
 const today = ref(new Date());
 const activeTab = ref(0);
 const cabangOptions = ref([]);
+const isTabBusy = ref(false);
 
 // ─── Badges & Formatting ──────────────────────────────────────────────────────
 const formattedPeriode = computed(() => {

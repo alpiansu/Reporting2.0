@@ -1,11 +1,29 @@
 /**
  * SSH Storage Service for Ceklist Prepare Closing
- * Executes remote disk space check via SSH on Linux servers using ssh2
+ * Executes remote disk space check via SSH on Linux (df) and Windows (PowerShell CIM/WMI)
  */
 import { Client } from "ssh2";
 import logger from "../../../config/logger.js";
 import ceklistPanduanService from "../../ceklist_panduan/ceklist_panduan.service.js";
 import spaceHddService from "./space_hdd.service.js";
+
+const WIN_DISK_CMD = `powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='SilentlyContinue'; $d = [System.IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady -and $_.TotalSize -gt 0 } | ForEach-Object { [PSCustomObject]@{ DeviceID = $_.Name.Substring(0, 2).ToUpper(); FreeSpace = $_.TotalFreeSpace; Size = $_.TotalSize } }; if (-not $d) { $d = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -ne $null } | ForEach-Object { [PSCustomObject]@{ DeviceID = ($_.Name + ':'); FreeSpace = $_.Free; Size = ($_.Used + $_.Free) } } }; @($d) | ConvertTo-Json -Compress"`;
+
+/**
+ * Extract target Windows drive letter from HDD_CHECK or input string.
+ * Examples: "D:", "D", "D:/", "Drive D", "C:" -> "D:"
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+export function extractWindowsDrive(text) {
+  if (!text || typeof text !== "string") return "D:";
+  const match = text.match(/([a-zA-Z]):/);
+  if (match) return `${match[1].toUpperCase()}:`;
+  const letterMatch = text.trim().match(/^[a-zA-Z]$/);
+  if (letterMatch) return `${letterMatch[0].toUpperCase()}:`;
+  return "D:";
+}
 
 /**
  * Extract target mount path from HDD_CHECK string if present.
@@ -17,9 +35,13 @@ import spaceHddService from "./space_hdd.service.js";
  *  "df -h /dev/mapper/centos-home" -> "/dev/mapper/centos-home"
  *
  * @param {string} hddCheckText
+ * @param {string} [os="LINUX"]
  * @returns {string}
  */
-export function extractDefaultPath(hddCheckText) {
+export function extractDefaultPath(hddCheckText, os = "LINUX") {
+  if (String(os).toUpperCase() === "WINDOWS") {
+    return extractWindowsDrive(hddCheckText);
+  }
   if (!hddCheckText || typeof hddCheckText !== "string") return "/home";
   const trimmed = hddCheckText.trim();
 
@@ -37,6 +59,61 @@ export function extractDefaultPath(hddCheckText) {
   if (trimmed.includes("/dev/sda1")) return "/dev/sda1";
 
   return "/home";
+}
+
+/**
+ * Parse JSON output of Windows Win32_LogicalDisk into structured disk objects.
+ * Matches the same structure as parseDfOutput for seamless downstream compatibility.
+ *
+ * @param {string} stdout
+ * @returns {Array<{ filesystem: string, totalMb: number, usedMb: number, availMb: number, availGb: number, freeSpaceStr: string, capacity: string, mountedOn: string }>}
+ */
+export function parseWindowsDisks(stdout) {
+  if (!stdout || typeof stdout !== "string") return [];
+  try {
+    let clean = stdout.trim();
+    const firstBracket = clean.indexOf("[");
+    const lastBracket = clean.lastIndexOf("]");
+    const firstBrace = clean.indexOf("{");
+    const lastBrace = clean.lastIndexOf("}");
+
+    if (firstBracket !== -1 && lastBracket !== -1 && lastBracket > firstBracket) {
+      clean = clean.substring(firstBracket, lastBracket + 1);
+    } else if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
+      clean = clean.substring(firstBrace, lastBrace + 1);
+    }
+
+    const raw = JSON.parse(clean);
+    const list = Array.isArray(raw) ? raw : [raw];
+    return list
+      .filter(d => d && d.DeviceID)
+      .map(d => {
+        const totalMb = Math.round((Number(d.Size) || 0) / (1024 * 1024));
+        const availMb = Math.round((Number(d.FreeSpace) || 0) / (1024 * 1024));
+        const usedMb = Math.max(0, totalMb - availMb);
+        const availGb = parseFloat((availMb / 1024).toFixed(1));
+        const capacity = totalMb > 0 ? `${Math.round((usedMb / totalMb) * 100)}%` : "0%";
+        const drive = String(d.DeviceID).toUpperCase();
+
+        return {
+          filesystem: drive,
+          totalMb,
+          size: totalMb,
+          usedMb,
+          used: usedMb,
+          availMb,
+          available: availMb,
+          availGb,
+          freeSpaceStr: `${availGb} GB`,
+          capacity,
+          mountedOn: drive,
+          mounted: drive,
+        };
+      });
+  } catch (err) {
+    logger.warn(`[ssh_storage.service] Gagal parse JSON disk Windows: ${err.message}`);
+    return [];
+  }
 }
 
 /**
@@ -236,12 +313,16 @@ class SshStorageService {
     }
 
     const port = parseInt(panduan.PORT_BULANAN, 10) || 22;
-    const defaultPath = extractDefaultPath(panduan.HDD_CHECK);
-    const pathToQuery =
+    const isWindows = String(panduan.OS || "").toUpperCase() === "WINDOWS";
+    const defaultPath = extractDefaultPath(panduan.HDD_CHECK, panduan.OS);
+    let pathToQuery =
       targetPath && typeof targetPath === "string" && targetPath.trim() ? targetPath.trim() : defaultPath;
 
-    // Use POSIX standard df with block size 1MB (1048576 bytes)
-    const command = `df -P -B1048576 "${pathToQuery}"`;
+    if (isWindows) {
+      pathToQuery = extractWindowsDrive(pathToQuery);
+    }
+
+    const command = isWindows ? WIN_DISK_CMD : `df -P -B1048576 "${pathToQuery}"`;
 
     let execResult;
     let actualPathChecked = pathToQuery;
@@ -256,17 +337,17 @@ class SshStorageService {
         timeoutMs,
       });
       logger.info(
-        `[ssh_storage.service] SSH Check using ip=${panduan.IP_BULANAN}, port=${port}, user=${panduan.USER_BULANAN}, command="${command}", pass=${panduan.PASS_BULANAN} completed with code ${execResult.code}`,
+        `[ssh_storage.service] SSH Check using ip=${panduan.IP_BULANAN}, port=${port}, user=${panduan.USER_BULANAN}, command="${command}" completed with code ${execResult.code}`,
       );
     } catch (err) {
       logger.warn(`[ssh_storage.service] SSH check failed for ${kdcab} on ${pathToQuery}: ${err.message}`);
       throw err;
     }
 
-    let parsed = parseDfOutput(execResult.stdout);
+    let parsed = isWindows ? parseWindowsDisks(execResult.stdout) : parseDfOutput(execResult.stdout);
 
-    // Fallback: if the specific target path was invalid or returned empty, try fallback to /home or /
-    if (parsed.length === 0 && pathToQuery !== "/home" && pathToQuery !== "/") {
+    // Fallback: if the specific target path was invalid or returned empty, try fallback to /home or / (Linux only)
+    if (!isWindows && parsed.length === 0 && pathToQuery !== "/home" && pathToQuery !== "/") {
       logger.warn(`[ssh_storage.service] Output empty for ${pathToQuery}, trying fallback to /home for ${kdcab}`);
       try {
         const fallbackCmd = `df -P -B1048576 /home`;
@@ -287,7 +368,7 @@ class SshStorageService {
 
     if (parsed.length === 0) {
       throw new Error(
-        `Tidak dapat membaca output df dari server ${kdcab} (${panduan.IP_BULANAN}). Output: ${execResult.stdout || execResult.stderr}`,
+        `Tidak dapat membaca output storage dari server ${kdcab} (${panduan.IP_BULANAN}). Output: ${execResult.stdout || execResult.stderr}`,
       );
     }
 
@@ -295,9 +376,9 @@ class SshStorageService {
     const diskDetail =
       parsed.find(
         m =>
-          m.mountedOn === actualPathChecked ||
-          m.filesystem === actualPathChecked ||
-          (m.mountedOn !== "/" && actualPathChecked.startsWith(m.mountedOn)),
+          m.mountedOn.toUpperCase() === actualPathChecked.toUpperCase() ||
+          m.filesystem.toUpperCase() === actualPathChecked.toUpperCase() ||
+          (!isWindows && m.mountedOn !== "/" && actualPathChecked.startsWith(m.mountedOn)),
       ) || parsed[0];
     const freeSpaceStr = diskDetail.freeSpaceStr;
 
@@ -312,7 +393,7 @@ class SshStorageService {
       periode,
       freeSpace: freeSpaceStr,
       tglCheck: todayStr,
-      os: "LINUX",
+      os: isWindows ? "WINDOWS" : "LINUX",
     });
 
     logger.info(`[ssh_storage.service] checkStorage success for ${kdcab}: ${freeSpaceStr} on ${actualPathChecked}`);
@@ -366,30 +447,35 @@ class SshStorageService {
     }
 
     const port = parseInt(panduan.PORT_BULANAN, 10) || 22;
+    const isWindows = String(panduan.OS || "").toUpperCase() === "WINDOWS";
+    const command = isWindows ? WIN_DISK_CMD : "df -P -B1048576";
+
     const { stdout } = await this.executeSshCommand({
       ip: panduan.IP_BULANAN,
       port,
       username: panduan.USER_BULANAN,
       password: panduan.PASS_BULANAN,
-      command: "df -P -B1048576",
+      command,
     });
 
-    return parseDfOutput(stdout);
+    return isWindows ? parseWindowsDisks(stdout) : parseDfOutput(stdout);
   }
 
   /**
    * Batch check storage for all SSH-enabled branches.
-   * Runs all branches concurrently with an aggressive per-host timeout (default 4000ms)
-   * to guarantee fast batch execution without blocking the orchestrator.
+   * Uses worker pool concurrency (default 3) and realistic timeout (default 15s)
+   * to prevent VPN router congestion and connection drops.
    *
    * @param {string} periode
    * @param {Object} [opts]
-   * @param {number} [opts.timeoutMs=4000]
+   * @param {number} [opts.timeoutMs=15000]
+   * @param {number} [opts.concurrency=3]
    * @returns {Promise<{ total: number, successCount: number, failedCount: number, results: Array<Object> }>}
    */
   async checkBatchStorage(periode, opts = {}) {
     if (!periode) throw new Error("periode wajib diisi");
-    const timeoutMs = opts.timeoutMs || 4000;
+    const timeoutMs = opts.timeoutMs || 15000;
+    const concurrency = Math.max(1, opts.concurrency || 3);
 
     const allPanduan = await ceklistPanduanService.getAll();
     const sshBranches = allPanduan.filter(
@@ -403,17 +489,24 @@ class SshStorageService {
       return { total: 0, successCount: 0, failedCount: 0, results: [] };
     }
 
-    const tasks = sshBranches.map(async p => {
-      try {
-        const res = await this.checkStorage({ kdcab: p.KDCAB, periode, timeoutMs });
-        return { kdcab: p.KDCAB, success: true, ...res };
-      } catch (err) {
-        logger.warn(`[ssh_storage.service] Batch check failed for ${p.KDCAB}: ${err.message}`);
-        return { kdcab: p.KDCAB, success: false, error: err.message };
+    const executedResults = [];
+    const queue = [...sshBranches];
+
+    const workers = Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
+      while (queue.length > 0) {
+        const p = queue.shift();
+        try {
+          const res = await this.checkStorage({ kdcab: p.KDCAB, periode, timeoutMs });
+          executedResults.push({ kdcab: p.KDCAB, success: true, ...res });
+        } catch (err) {
+          logger.warn(`[ssh_storage.service] Batch check failed for ${p.KDCAB}: ${err.message}`);
+          executedResults.push({ kdcab: p.KDCAB, success: false, error: err.message });
+        }
       }
     });
 
-    const executedResults = await Promise.all(tasks);
+    await Promise.all(workers);
+
     const successCount = executedResults.filter(r => r.success).length;
     const failedCount = executedResults.filter(r => !r.success).length;
 
@@ -425,12 +518,20 @@ class SshStorageService {
     };
   }
 
-  extractDefaultPath(text) {
-    return extractDefaultPath(text);
+  extractDefaultPath(text, os = "LINUX") {
+    return extractDefaultPath(text, os);
+  }
+
+  extractWindowsDrive(text) {
+    return extractWindowsDrive(text);
   }
 
   parseDfOutput(stdout) {
     return parseDfOutput(stdout);
+  }
+
+  parseWindowsDisks(stdout) {
+    return parseWindowsDisks(stdout);
   }
 }
 

@@ -28,14 +28,13 @@ class CeklistPrepClosingService {
   async initSpaceHdd(periode) {
     const templateResult = await spaceHddService.getBulkTemplate(periode);
 
-    // Otomatis lakukan pengecekan sisa storage via SSH untuk seluruh server Linux
-    // Dibatasi dengan batas waktu maksimal 7 detik agar tidak memblokir respon HTTP
+    // Otomatis lakukan pengecekan sisa storage via SSH untuk seluruh server SSH
     let sshResult = null;
     try {
-      const sshPromise = sshStorageService.checkBatchStorage(periode, { timeoutMs: 4000 });
+      const sshPromise = sshStorageService.checkBatchStorage(periode, { timeoutMs: 12000, concurrency: 3 });
       let timeoutHandle;
       const timeoutPromise = new Promise((_, reject) => {
-        timeoutHandle = setTimeout(() => reject(new Error("Timeout proses pengecekan SSH batch (7s)")), 7000);
+        timeoutHandle = setTimeout(() => reject(new Error("Timeout proses pengecekan SSH batch (25s)")), 25000);
       });
       sshResult = await Promise.race([sshPromise, timeoutPromise]);
       clearTimeout(timeoutHandle);

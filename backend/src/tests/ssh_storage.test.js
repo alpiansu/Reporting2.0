@@ -56,6 +56,54 @@ describe("SshStorageService", () => {
       expect(sshStorageService.extractDefaultPath("")).toBe("/home");
       expect(sshStorageService.extractDefaultPath(null)).toBe("/home");
     });
+
+    it("extracts Windows drive letters when os is WINDOWS", () => {
+      expect(sshStorageService.extractDefaultPath("D:", "WINDOWS")).toBe("D:");
+      expect(sshStorageService.extractDefaultPath("d", "WINDOWS")).toBe("D:");
+      expect(sshStorageService.extractDefaultPath("Drive C:", "WINDOWS")).toBe("C:");
+      expect(sshStorageService.extractDefaultPath("", "WINDOWS")).toBe("D:");
+    });
+  });
+
+  describe("parseWindowsDisks", () => {
+    it("parses valid PowerShell JSON output into standard disk objects", () => {
+      const json = JSON.stringify([
+        { DeviceID: "C:", FreeSpace: 16106127360, Size: 107374182400 },
+        { DeviceID: "D:", FreeSpace: 53687091200, Size: 214748364800 },
+      ]);
+      const result = sshStorageService.parseWindowsDisks(json);
+      expect(result).toHaveLength(2);
+      expect(result[0].filesystem).toBe("C:");
+      expect(result[0].availGb).toBe(15);
+      expect(result[1].filesystem).toBe("D:");
+      expect(result[1].availGb).toBe(50);
+      expect(result[1].freeSpaceStr).toBe("50 GB");
+    });
+
+    it("handles single object JSON output from PowerShell", () => {
+      const json = JSON.stringify({ DeviceID: "D:", FreeSpace: 25062100992, Size: 107373129728 });
+      const result = sshStorageService.parseWindowsDisks(json);
+      expect(result).toHaveLength(1);
+      expect(result[0].filesystem).toBe("D:");
+      expect(result[0].availGb).toBe(23.3);
+    });
+
+    it("extracts JSON even when stdout contains banner or warning text", () => {
+      const bannerWithJson = `
+WARNING: Some remote warning message
+[{"DeviceID":"D:","FreeSpace":53687091200,"Size":214748364800}]
+Some trailing notice
+`;
+      const result = sshStorageService.parseWindowsDisks(bannerWithJson);
+      expect(result).toHaveLength(1);
+      expect(result[0].filesystem).toBe("D:");
+      expect(result[0].freeSpaceStr).toBe("50 GB");
+    });
+
+    it("gracefully handles invalid JSON", () => {
+      expect(sshStorageService.parseWindowsDisks("invalid json")).toEqual([]);
+      expect(sshStorageService.parseWindowsDisks("")).toEqual([]);
+    });
   });
 
   describe("parseDfOutput", () => {
@@ -166,6 +214,52 @@ describe("SshStorageService", () => {
           freeSpace: "200 GB",
           os: "LINUX",
           ip: "192.168.23.211",
+        })
+      );
+    });
+
+    it("executes PowerShell command for Windows SSH branch and persists free space with OS WINDOWS", async () => {
+      ceklistPanduanService.getOne.mockResolvedValueOnce({
+        KDCAB: "G026",
+        NAMACAB: "TANGERANG 1",
+        OS: "WINDOWS",
+        REMOTE_BULANAN: "SSH",
+        IP_BULANAN: "192.168.36.100",
+        USER_BULANAN: "sshmonitor",
+        PASS_BULANAN: "pass123",
+        HDD_CHECK: "D:",
+      });
+
+      const winOutput = JSON.stringify([
+        { DeviceID: "C:", FreeSpace: 21474836480, Size: 107374182400 },
+        { DeviceID: "D:", FreeSpace: 85899345920, Size: 214748364800 },
+      ]);
+
+      const execSpy = jest.spyOn(sshStorageService, "executeSshCommand").mockResolvedValueOnce({ stdout: winOutput, stderr: "" });
+
+      const result = await sshStorageService.checkStorage({
+        kdcab: "G026",
+        periode: "2026-10",
+      });
+
+      expect(result.success).toBe(true);
+      expect(result.freeSpace).toBe("80 GB");
+      expect(result.targetPath).toBe("D:");
+      expect(result.matchedMount).toBe("D:");
+      expect(execSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          ip: "192.168.36.100",
+          command: expect.stringContaining("System.IO.DriveInfo"),
+        })
+      );
+
+      expect(spaceHddService.upsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kdcab: "G026",
+          periode: "2026-10",
+          freeSpace: "80 GB",
+          os: "WINDOWS",
+          ip: "192.168.36.100",
         })
       );
     });

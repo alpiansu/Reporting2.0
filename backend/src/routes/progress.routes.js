@@ -3,9 +3,9 @@
  * Universal SSE endpoints for progress tracking across all modules
  */
 import express from 'express';
-import jwt from 'jsonwebtoken';
 import { ProgressHelper } from '../services/progress/index.js';
 import logger from '../config/logger.js';
+import jwt from '../config/jwt.js';
 
 const router = express.Router();
 
@@ -20,15 +20,14 @@ const authenticateSSE = (req, res, next) => {
     return res.end();
   }
 
-  try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    req.user = decoded;
-    next();
-  } catch (error) {
+  const decoded = jwt.verifyToken(token);
+  if (!decoded) {
     res.status(401);
     res.write(`data: ${JSON.stringify({ error: "Invalid or expired token" })}\n\n`);
     return res.end();
   }
+  req.user = decoded;
+  next();
 };
 
 /**

@@ -1,7 +1,6 @@
 import AuthService from "./auth.service.js";
 import UserActivityService from "../user-activity/userActivity.service.js";
 import logger from "../../config/logger.js";
-import jwt from "../../config/jwt.js";
 
 const userActivityService = new UserActivityService();
 const authService = new AuthService();
@@ -215,13 +214,16 @@ export const updateProfile = async (req, res, next) => {
  * Refresh JWT token
  */
 export const refreshToken = async (req, res, next) => {
-  // User is already authenticated by middleware
-  const user = req.user;
+  try {
+    const token = await authService.refreshAccessToken(req.body?.refreshToken);
+    if (!token) {
+      return res.status(401).json({ message: "Invalid or expired refresh token" });
+    }
 
-  // Generate new token
-  const token = jwt.generateToken(user);
-
-  res.status(200).json({ token });
+    res.status(200).json({ token });
+  } catch (error) {
+    next(error);
+  }
 };
 
 /**

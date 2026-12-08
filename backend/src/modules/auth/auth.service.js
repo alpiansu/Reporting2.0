@@ -75,6 +75,7 @@ class AuthService {
 
       // Generate JWT token
       const token = jwt.generateToken(user);
+      const refreshToken = jwt.generateRefreshToken(user);
 
       // Return user data (excluding password) and token
       const { password: _, ...userData } = user;
@@ -84,6 +85,7 @@ class AuthService {
       return {
         user: userData,
         token,
+        refreshToken,
       };
     } catch (error) {
       logger.error(`Login failed: ${error.message}`);
@@ -103,17 +105,29 @@ class AuthService {
 
       // Generate JWT token
       const token = jwt.generateToken(user);
+      const refreshToken = jwt.generateRefreshToken(user);
 
       logger.info(`New user registered: ${user.username}`);
 
       return {
         user,
         token,
+        refreshToken,
       };
     } catch (error) {
       logger.error(`Registration failed: ${error.message}`);
       throw error;
     }
+  }
+
+  async refreshAccessToken(refreshToken) {
+    const payload = jwt.verifyRefreshToken(refreshToken);
+    if (!payload) return null;
+
+    const user = await userService.getUserWithPasswordById(payload.id);
+    if (!user || !user.isActive) return null;
+
+    return jwt.generateToken(user);
   }
 
   /**

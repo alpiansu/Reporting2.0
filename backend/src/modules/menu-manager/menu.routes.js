@@ -17,28 +17,32 @@ import { getAllMenus,
   updateMenuItem,
   deleteMenuItem,
   moveMenuItem } from './menu.controller.js';
-import { authenticateJWT } from '../../middlewares/index.js';
+import { authenticateJWT, authorizeRole } from '../../middlewares/index.js';
 
 const router = express.Router();
 
-// Semua endpoint menu hanya bisa diakses oleh admin & superadmin
-router.get("/", authenticateJWT, getAllMenus);
-router.get("/:id", authenticateJWT, getMenuById);
-router.get("/role/:role", authenticateJWT, getMenusByRole);
-router.get("/user/current", authenticateJWT, getMenusForCurrentUser);
-router.post("/", authenticateJWT, createMenu);
-router.put("/:id", authenticateJWT, updateMenu);
-router.delete("/:id", authenticateJWT, deleteMenu);
+router.use(authenticateJWT);
+
+router.get("/", getAllMenus);
+router.get("/:id", getMenuById);
+router.get("/role/:role", getMenusByRole);
+router.get("/user/current", getMenusForCurrentUser);
+
+router.use(authorizeRole(["admin", "superadmin"]));
+
+router.post("/", createMenu);
+router.put("/:id", updateMenu);
+router.delete("/:id", deleteMenu);
 
 // ===== CATEGORY ROUTES =====
-router.post("/categories", authenticateJWT, createCategory);
-router.put("/categories/:id", authenticateJWT, updateCategory);
-router.delete("/categories/:id", authenticateJWT, deleteCategory);
+router.post("/categories", createCategory);
+router.put("/categories/:id", updateCategory);
+router.delete("/categories/:id", deleteCategory);
 
 // ===== MENU ITEM ROUTES =====
-router.post("/categories/:categoryId/items", authenticateJWT, addMenuItem);
-router.put("/categories/:categoryId/items/:itemId", authenticateJWT, updateMenuItem);
-router.delete("/categories/:categoryId/items/:itemId", authenticateJWT, deleteMenuItem);
-router.post("/categories/:fromCategoryId/items/:itemId/move/:toCategoryId", authenticateJWT, moveMenuItem);
+router.post("/categories/:categoryId/items", addMenuItem);
+router.put("/categories/:categoryId/items/:itemId", updateMenuItem);
+router.delete("/categories/:categoryId/items/:itemId", deleteMenuItem);
+router.post("/categories/:fromCategoryId/items/:itemId/move/:toCategoryId", moveMenuItem);
 
 export default router;

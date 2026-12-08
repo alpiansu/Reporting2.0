@@ -5,6 +5,8 @@ import fs from "fs/promises";
 import path from "path";
 import logger from "../../config/logger.js";
 import bcrypt from "bcrypt";
+import { Mutex } from "async-mutex";
+import { writeAtomicWithRetry } from "../../utils/file.utils.js";
 
 class UserService {
   constructor() {
@@ -17,6 +19,8 @@ class UserService {
     this.cacheTTL = 15 * 60 * 1000;
     this.lastAccessTime = 0;
     this.cacheTimer = null;
+    this.fileMutex = new Mutex();
+    this.createMutex = new Mutex();
   }
 
   /** Ensure cache validity */
@@ -75,8 +79,8 @@ class UserService {
         this.userList = JSON.parse(data);
         logger.info(`Loaded ${this.userList.length} users from JSON file`);
       } catch (error) {
-        // If file doesn't exist or is invalid, create an empty file with default admin user
-        if (error.code === "ENOENT" || error instanceof SyntaxError) {
+        // If file doesn't exist, create it with the default admin user
+        if (error.code === "ENOENT") {
           // Create default admin user
           this.userList = [
             {
@@ -112,7 +116,9 @@ class UserService {
    */
   async saveToFile() {
     try {
-      await fs.writeFile(this.filePath, JSON.stringify(this.userList, null, 2));
+      await this.fileMutex.runExclusive(() =>
+        writeAtomicWithRetry(this.filePath, JSON.stringify(this.userList, null, 2)),
+      );
       // logger.info(`Saved ${this.userList.length} users to JSON file`);
     } catch (error) {
       logger.error(`Failed to save users to file: ${error.message}`);
@@ -220,45 +226,46 @@ class UserService {
    */
   async createUser(userData) {
     try {
-      await this.ensureInitialized();
-
-      // Check if username already exists
-      const existingUser = this.userList.find(user => user.username === userData.username);
-
-      if (existingUser) {
-        throw new Error("Username already exists");
-      }
-
-      // Generate new ID
-      const newId = this.userList.length > 0 ? Math.max(...this.userList.map(user => user.id)) + 1 : 1;
-
-      // Hash password
+      await this.createMutex.runExclusive(() => this.ensureInitialized());
       const hashedPassword = await this.hashPassword(userData.password);
 
-      // Create new user
-      const newUser = {
-        id: newId,
-        username: userData.username,
-        email: userData.email,
-        password: hashedPassword,
-        fullName: userData.fullName || "",
-        role: userData.role || "user",
-        isActive: userData.isActive !== undefined ? userData.isActive : true,
-        lastLogin: null,
-        profileImage: userData.profileImage || null,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      };
+      return await this.createMutex.runExclusive(async () => {
+        await this.ensureInitialized();
+        // Check if username already exists
+        const existingUser = this.userList.find(user => user.username === userData.username);
 
-      // Add to user list
-      this.userList.push(newUser);
+        if (existingUser) {
+          throw new Error("Username already exists");
+        }
 
-      // Save to file
-      await this.saveToFile();
+        // Generate new ID
+        const newId = this.userList.length > 0 ? Math.max(...this.userList.map(user => user.id)) + 1 : 1;
 
-      // Return user without password
-      const { password, ...userWithoutPassword } = newUser;
-      return userWithoutPassword;
+        // Create new user
+        const newUser = {
+          id: newId,
+          username: userData.username,
+          email: userData.email,
+          password: hashedPassword,
+          fullName: userData.fullName || "",
+          role: userData.role || "user",
+          isActive: userData.isActive !== undefined ? userData.isActive : true,
+          lastLogin: null,
+          profileImage: userData.profileImage || null,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        };
+
+        // Add to user list
+        this.userList.push(newUser);
+
+        // Save to file
+        await this.saveToFile();
+
+        // Return user without password
+        const { password, ...userWithoutPassword } = newUser;
+        return userWithoutPassword;
+      });
     } catch (error) {
       logger.error(`Error in createUser: ${error.message}`);
       throw error;

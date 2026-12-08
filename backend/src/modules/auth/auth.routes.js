@@ -23,7 +23,7 @@ router.put("/change-password", authenticateJWT, changePassword);
 router.put("/profile", authenticateJWT, updateProfile);
 router.post("/profile-image", authenticateJWT, multerProfileImage.single("image"), uploadProfileImage);
 router.delete("/profile-image", authenticateJWT, deleteProfileImage);
-router.post("/refresh-token", authenticateJWT, refreshToken);
+router.post("/refresh-token", refreshToken);
 router.post("/logout", authenticateJWT, logout);
 
 export default router;

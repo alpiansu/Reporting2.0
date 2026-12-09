@@ -10,7 +10,7 @@ const __dirname = path.dirname(__filename);
 
 export const processCetakNrb = async (req, res) => {
   try {
-    const { cabang, store, bukti_no, source, tanggal } = req.body;
+    const { cabang, store, bukti_no, source = "wrc", tanggal } = req.body;
     const username = req.user?.username || "system";
 
     if (!bukti_no) return apiResponse.badRequest(res, "Bukti No is required");
@@ -18,6 +18,10 @@ export const processCetakNrb = async (req, res) => {
     if (!cabang) return apiResponse.badRequest(res, "Cabang is required");
     if (!source || !["wrc", "store"].includes(source)) {
       return apiResponse.badRequest(res, "Source must be 'wrc' or 'store'");
+    }
+    // Cetak langsung ke DB toko hanya boleh dilakukan superadmin.
+    if (source === "store" && req.user?.role !== "superadmin") {
+      return apiResponse.error(res, "Direct store access is limited to superadmin", 403);
     }
     if (source === "wrc" && !tanggal) {
       return apiResponse.badRequest(res, "Tanggal is required for WRC source");

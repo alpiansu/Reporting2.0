@@ -7,6 +7,7 @@ import { fileURLToPath } from "url";
 import logger from "../../config/logger.js";
 import { apiResponse } from "../../utils/index.js";
 import cetakBpbService from "./cetak_bpb.service.js";
+import config from "./cetak_bpb.config.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -17,7 +18,7 @@ const __dirname = path.dirname(__filename);
  */
 export const processCetakBpb = async (req, res) => {
   try {
-    const { store, bukti_no } = req.body;
+    const { cabang, store, bukti_no, source = "wrc", tanggal } = req.body;
     const username = req.user?.username || "system";
 
     if (!bukti_no) {
@@ -27,29 +28,34 @@ export const processCetakBpb = async (req, res) => {
     if (!store) {
         return apiResponse.badRequest(res, "Store selection is required");
     }
+    if (!["store", "wrc"].includes(source)) {
+      return apiResponse.badRequest(res, "Source must be 'store' or 'wrc'");
+    }
+    // Cetak langsung ke DB toko hanya boleh dilakukan superadmin.
+    if (source === "store" && req.user?.role !== "superadmin") {
+      return apiResponse.error(res, "Direct store access is limited to superadmin", 403);
+    }
+    if (source === "wrc" && !cabang) {
+      return apiResponse.badRequest(res, "Cabang is required for WRC source");
+    }
+    if (source === "wrc" && !config.helpers.toTableDate(tanggal)) {
+      return apiResponse.badRequest(res, "A valid transaction date is required for WRC source");
+    }
 
-    logger.info(`Starting BPB print process: bukti_no=${bukti_no}, store=${store}, user=${username}`);
+    logger.info(`Starting BPB print process: bukti_no=${bukti_no}, store=${store}, source=${source}, user=${username}`);
 
     // Call service and wait for completion to send file directly
     const result = await cetakBpbService.processCetakBpb({ 
+      cabang,
       store, 
-      bukti_no, 
+      bukti_no,
+      source,
+      tanggal,
       username 
     });
 
-    if (result.success && result.filePath) {
-        // Send file for download
-        return res.download(result.filePath, result.fileName, (err) => {
-            if (err) {
-                logger.error(`Error downloading file ${result.fileName}: ${err.message}`);
-                // Only send error if headers haven't been sent
-                if (!res.headersSent) {
-                    return apiResponse.error(res, "Error downloading generated file");
-                }
-            }
-            // Optional: delete file after download to keep server clean
-            // fs.unlinkSync(result.filePath); 
-        });
+    if (result.success && result.pdfBytes) {
+        return res.type("application/pdf").attachment(result.fileName).send(Buffer.from(result.pdfBytes));
     } else {
         return apiResponse.error(res, result.message || "No BPB documents found for the given criteria");
     }

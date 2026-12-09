@@ -58,6 +58,22 @@
           <small class="p-error" v-if="errors.store">{{ errors.store }}</small>
           <small class="helper-text" v-else>Ketik kode atau nama toko untuk mencari.</small>
         </div>
+
+        <div class="col-12 md:col-6 field">
+          <label class="field-label">Sumber Data <span class="text-red-500">*</span></label>
+          <SelectButton v-model="formData.source" :options="sourceOptions" optionLabel="label" optionValue="value"
+            :disabled="isProcessing" @change="handleSourceChange" class="mt-1" />
+          <small class="p-error" v-if="errors.source">{{ errors.source }}</small>
+        </div>
+
+        <div class="col-12 md:col-6 field" v-if="formData.source === 'wrc'">
+          <label for="tanggal" class="field-label">Tanggal Transaksi <span class="text-red-500">*</span></label>
+          <Calendar id="tanggal" v-model="formData.tanggal" view="date" dateFormat="dd/mm/yy"
+            placeholder="Pilih tanggal transaksi" :maxDate="today" showIcon class="w-full"
+            :class="{ 'p-invalid': errors.tanggal }" :disabled="isProcessing" />
+          <small class="p-error" v-if="errors.tanggal">{{ errors.tanggal }}</small>
+          <small class="helper-text" v-else>Tanggal transaksi BPB untuk menentukan tabel harian WRC.</small>
+        </div>
       </div>
 
       <div class="form-actions mt-3">
@@ -84,13 +100,14 @@
 </template>
 
 <script setup>
-import { ref, reactive, onMounted, watch } from 'vue';
+import { ref, reactive, computed, onMounted } from 'vue';
 import Dropdown from 'primevue/dropdown';
 import InputText from 'primevue/inputtext';
 import Button from 'primevue/button';
-import { useCabangStore } from '@/stores';
+import SelectButton from 'primevue/selectbutton';
+import Calendar from 'primevue/calendar';
+import { useCabangStore, useAuthStore } from '@/stores';
 import StoreService from '@/services/store.service';
-import { useToastService } from '@/utils/toast';
 
 const props = defineProps({
   isProcessing: {
@@ -101,26 +118,38 @@ const props = defineProps({
 
 const emit = defineEmits(['process']);
 
-const toast = useToastService();
 const cabangStore = useCabangStore();
+const authStore = useAuthStore();
+const today = ref(new Date());
+// Opsi DB toko hanya untuk superadmin; WRC jadi default.
+const isSuperAdmin = computed(() => authStore.user?.role === 'superadmin');
 
 // Form State
 const formData = reactive({
   cabang: '',
   store: null,
-  bukti_no: ''
+  bukti_no: '',
+  source: 'wrc',
+  tanggal: null,
 });
 
 const errors = reactive({
   cabang: '',
   store: '',
-  bukti_no: ''
+  bukti_no: '',
+  source: '',
+  tanggal: '',
 });
 
 // Options State
 const cabangOptions = ref([]);
 const storeOptions = ref([]);
 const loadingStores = ref(false);
+const sourceOptions = computed(() => {
+  const options = [{ label: 'WRC', value: 'wrc' }];
+  if (isSuperAdmin.value) options.unshift({ label: 'Toko', value: 'store' });
+  return options;
+});
 
 // Load Cabang on Mount
 onMounted(async () => {
@@ -138,6 +167,11 @@ const handleCabangChange = () => {
   if (formData.cabang) {
     fetchStores('');
   }
+};
+
+const handleSourceChange = () => {
+  formData.tanggal = null;
+  errors.tanggal = '';
 };
 
 let searchTimeout = null;
@@ -199,6 +233,8 @@ const validateForm = () => {
   errors.cabang = '';
   errors.store = '';
   errors.bukti_no = '';
+  errors.source = '';
+  errors.tanggal = '';
 
   if (!formData.cabang) {
     errors.cabang = 'Cabang wajib dipilih';
@@ -214,6 +250,14 @@ const validateForm = () => {
     errors.bukti_no = 'Nomor Bukti wajib diisi';
     isValid = false;
   }
+  if (!formData.source) {
+    errors.source = 'Sumber data wajib dipilih';
+    isValid = false;
+  }
+  if (formData.source === 'wrc' && !formData.tanggal) {
+    errors.tanggal = 'Tanggal wajib diisi untuk sumber WRC';
+    isValid = false;
+  }
 
   return isValid;
 };
@@ -221,7 +265,12 @@ const validateForm = () => {
 // Submit handler
 const handleSubmit = () => {
   if (!validateForm()) return;
-  emit('process', { ...formData });
+  const payload = { ...formData };
+  if (formData.source === 'wrc' && formData.tanggal) {
+    const date = formData.tanggal;
+    payload.tanggal = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+  }
+  emit('process', payload);
 };
 
 // Reset form
@@ -229,9 +278,13 @@ const resetForm = () => {
   formData.cabang = '';
   formData.store = null;
   formData.bukti_no = '';
+  formData.source = 'wrc';
+  formData.tanggal = null;
   errors.cabang = '';
   errors.store = '';
   errors.bukti_no = '';
+  errors.source = '';
+  errors.tanggal = '';
   storeOptions.value = [];
 };
 </script>

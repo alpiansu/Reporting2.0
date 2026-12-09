@@ -64,7 +64,7 @@ import InputText from 'primevue/inputtext';
 import Button from 'primevue/button';
 import SelectButton from 'primevue/selectbutton';
 import Calendar from 'primevue/calendar';
-import { useCabangStore } from '@/stores';
+import { useCabangStore, useAuthStore } from '@/stores';
 import StoreService from '@/services/store.service';
 import { useToastService } from '@/utils/toast';
 
@@ -72,18 +72,23 @@ const props = defineProps({ isProcessing: { type: Boolean, default: false } });
 const emit = defineEmits(['process']);
 const toast = useToastService();
 const cabangStore = useCabangStore();
+const authStore = useAuthStore();
 
 const today = ref(new Date());
-const formData = reactive({ cabang: '', store: null, bukti_no: '', source: 'store', tanggal: null });
+// Opsi DB toko hanya untuk superadmin; WRC jadi default.
+const isSuperAdmin = computed(() => authStore.user?.role === 'superadmin');
+
+const formData = reactive({ cabang: '', store: null, bukti_no: '', source: 'wrc', tanggal: null });
 const errors = reactive({ cabang: '', store: '', bukti_no: '', source: '', tanggal: '' });
 const cabangOptions = ref([]);
 const storeOptions = ref([]);
 const loadingStores = ref(false);
 
-const sourceOptions = ref([
-  { label: 'Toko', value: 'store' },
-  { label: 'WRC', value: 'wrc' },
-]);
+const sourceOptions = computed(() => {
+  const options = [{ label: 'WRC', value: 'wrc' }];
+  if (isSuperAdmin.value) options.unshift({ label: 'Toko', value: 'store' });
+  return options;
+});
 
 const isFormValid = computed(() => {
   if (!formData.cabang || !formData.store || !formData.bukti_no || !formData.source) return false;
@@ -163,7 +168,7 @@ const handleSubmit = () => {
 
 const resetForm = () => {
   formData.cabang = ''; formData.store = null; formData.bukti_no = '';
-  formData.source = 'store'; formData.tanggal = null;
+  formData.source = 'wrc'; formData.tanggal = null;
   errors.cabang = ''; errors.store = ''; errors.bukti_no = ''; errors.source = ''; errors.tanggal = '';
   storeOptions.value = [];
 };

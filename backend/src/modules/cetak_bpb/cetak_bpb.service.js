@@ -1,51 +1,31 @@
-import fs from "fs";
-import path from "path";
-import { fileURLToPath } from "url";
+import mysql from "mysql2/promise";
 import { PDFDocument, StandardFonts } from "pdf-lib";
-import moment from "moment-timezone";
-import pLimit from "p-limit";
 import logger from "../../config/logger.js";
 import config from "./cetak_bpb.config.js";
 import dbStore from "../../config/db_store.js";
 import storeService from "../store/storeService.js";
-import progressService from "../progress/progress.service.js";
+import WrcBulananService from "../../services/wrc.service.js";
+import MCabangService from "../m_cabang/m_cabang.service.js";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const mCabangService = new MCabangService();
 
 class CetakBpbService {
   /**
-   * Cleanup output directory before processing
-   */
-  cleanupOutputDirectory() {
-    try {
-      const outputDir = path.join(__dirname, "../../output/bpb");
-      if (fs.existsSync(outputDir)) {
-        const files = fs.readdirSync(outputDir);
-        for (const file of files) {
-          const filePath = path.join(outputDir, file);
-          if (fs.statSync(filePath).isFile()) {
-            fs.unlinkSync(filePath);
-          }
-        }
-        logger.info(`Cleaned up output directory: ${outputDir}`);
-      }
-    } catch (error) {
-      logger.error(`Failed to cleanup output directory: ${error.message}`);
-    }
-  }
-
-  /**
    * Process BPB printing for exactly one store
-   * @param {Object} params - { cabang, store, bukti_no, username }
+   * @param {Object} params - { cabang, store, bukti_no, source, tanggal, username }
    */
-  async processCetakBpb({ store, bukti_no, username }) {
+  async processCetakBpb({ cabang, store, bukti_no, source = "wrc", tanggal, username }) {
     try {
-      // 0. Cleanup output directory before processing
-      this.cleanupOutputDirectory();
-
       if (!store) {
         throw new Error("Store code must be specified");
+      }
+      if (!["store", "wrc"].includes(source)) {
+        throw new Error("Source must be 'store' or 'wrc'");
+      }
+
+      const tableDate = source === "wrc" ? config.helpers.toTableDate(tanggal) : null;
+      if (source === "wrc" && (!cabang || !tableDate)) {
+        throw new Error("A valid cabang and transaction date are required for WRC source");
       }
 
       // 1. Identify target store
@@ -55,19 +35,27 @@ class CetakBpbService {
         throw new Error(`Store ${store} not found`);
       }
 
-      logger.info(`Processing BPB print for store ${store} by ${username}`);
+      logger.info(`Processing BPB print for store ${store} from ${source} by ${username}`);
 
-      // 2. Process Store BPB
-      const result = await this.processStoreBpb(selectedStore, bukti_no);
+      const result = source === "wrc"
+        ? await this.processWrcBpb(cabang, selectedStore.storeCode, bukti_no, tableDate)
+        : await this.processStoreBpb(selectedStore, bukti_no);
       
       if (!result.success) {
         throw new Error(result.error || "Failed to process BPB");
       }
 
+      const pdfBytes = await this.generatePdfFile(
+        selectedStore.storeCode,
+        bukti_no,
+        result.header,
+        result.details,
+      );
+
       return {
         success: true,
-        filePath: result.filePath,
-        fileName: `BPB_${store}_${bukti_no}.pdf`
+        pdfBytes,
+        fileName: `BPB_${store}_${bukti_no}.pdf`,
       };
     } catch (error) {
       logger.error(`Failed to process Cetak BPB: ${error.message}`);
@@ -89,35 +77,61 @@ class CetakBpbService {
       pool = await dbStore.createDbStore(storeInfo.dbHost);
       
       // Fetch Header
-      const [headerRows] = await pool.query(config.queries.header(bukti_no));
+      const [headerRows] = await pool.query(config.queries.header, [bukti_no]);
       if (!headerRows || headerRows.length === 0) {
         return { success: false, error: `Bukti No ${bukti_no} tidak ditemukan di toko ${store.storeCode}` };
       }
       const header = headerRows[0];
 
       // Fetch Details
-      const [details] = await pool.query(config.queries.detail(bukti_no));
+      const [details] = await pool.query(config.queries.detail, [bukti_no]);
 
-      // Generate PDF
-      const outName = `BPB_${store.storeCode}_${bukti_no}.pdf`;
-      const outPath = path.join(__dirname, "../../output/bpb", outName);
-      
-      fs.mkdirSync(path.dirname(outPath), { recursive: true });
-      await this.generatePdfFile(store.storeCode, bukti_no, header, details || [], outPath);
-
-      return { success: true, filePath: outPath };
+      return { success: true, header, details: details || [] };
     } catch (error) {
       return { success: false, error: error.message };
+    } finally {
+      if (pool) await pool.end();
+    }
+  }
+
+  async processWrcBpb(cabang, store, bukti_no, tableDate) {
+    let pool;
+    try {
+      const wrcService = new WrcBulananService();
+      const wrcConfig = await wrcService.getConnWRC(cabang);
+      pool = mysql.createPool({ ...wrcConfig, connectionLimit: 3 });
+
+      const [headerRows] = await pool.query(config.queries.wrcHeader(tableDate), [
+        store,
+        bukti_no,
+        store,
+      ]);
+      if (!headerRows || headerRows.length === 0) {
+        return { success: false, error: `Bukti No ${bukti_no} tidak ditemukan di WRC toko ${store}` };
+      }
+
+      const header = headerRows[0];
+      // Nama counterparty non-supplier (kode cabang, awalan G) tidak ada di WRC —
+      // ambil dari m_cabang milik kita (pola sama dengan cetak_nrb).
+      if (!header.NAMA && header.SUPCO) {
+        const cabang = await mCabangService.getCabangByCode(header.SUPCO);
+        if (cabang) header.NAMA = cabang.namacab;
+      }
+
+      const [details] = await pool.query(config.queries.wrcDetail(tableDate), [bukti_no, store]);
+      return { success: true, header, details: details || [] };
+    } catch (error) {
+      return { success: false, error: error.message };
+    } finally {
+      if (pool) await pool.end();
     }
   }
 
   /**
    * PDF Generation logic
    */
-  async generatePdfFile(kdtk, bukti_no, header, details, outputPath) {
+  async generatePdfFile(kdtk, bukti_no, header, details) {
     const pdfDoc = await PDFDocument.create();
-    const page = pdfDoc.addPage([595.28, 841.89]); // A4 portrait
-    const { width, height } = page.getSize();
     const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
     const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
 
@@ -143,55 +157,53 @@ class CetakBpbService {
       totalDPPPPN += total;
     }
 
-    // Header Title
-    page.drawText("BUKTI PENGIRIMAN/PENERIMAAN BARANG", {
-      x: 146, y: height - 17, size: 12, font: fontBold,
-    });
-
-    // Top Section Left
-    const topY = height - 50;
-    page.drawText(header.TOKO || "", { x: 20, y: topY, size: 9, font: fontBold });
-    page.drawText(`Kode - Nama Supplier  : ${header.SUPCO || ""}`, { x: 20, y: topY - 15, size: 9, font });
-    page.drawText(`NamaSupplier               : ${(header.NAMA || "").slice(0, 30)}`, { x: 20, y: topY - 30, size: 9, font });
-
-    // Top Section Right
     const now = new Date();
-    const drawRightLabel = (label, value, yOffset, valueX = 326) => {
-      page.drawText(label, { x: 264, y: topY - yOffset, size: 9, font });
-      page.drawText(`: ${value}`, { x: valueX, y: topY - yOffset, size: 9, font });
+
+    let page;
+    let currentY;
+    const drawPageHeader = () => {
+      page = pdfDoc.addPage([595.28, 841.89]);
+      const { width, height } = page.getSize();
+      const topY = height - 50;
+      page.drawText("BUKTI PENGIRIMAN/PENERIMAAN BARANG", {
+        x: 146, y: height - 17, size: 12, font: fontBold,
+      });
+      page.drawText(header.TOKO || "", { x: 20, y: topY, size: 9, font: fontBold });
+      page.drawText(`Kode - Nama Supplier  : ${header.SUPCO || ""}`, { x: 20, y: topY - 15, size: 9, font });
+      page.drawText(`NamaSupplier               : ${(header.NAMA || "").slice(0, 30)}`, { x: 20, y: topY - 30, size: 9, font });
+
+      const drawRightLabel = (label, value, yOffset, valueX = 326) => {
+        page.drawText(label, { x: 264, y: topY - yOffset, size: 9, font });
+        page.drawText(`: ${value}`, { x: valueX, y: topY - yOffset, size: 9, font });
+      };
+
+      page.drawText("No. Ref Ba SK", { x: 264, y: topY, size: 9, font });
+      page.drawText(":", { x: 326, y: topY, size: 9, font });
+      page.drawText("/", { x: 387, y: topY, size: 9, font });
+      drawRightLabel("No. Ref PB", `${header.INVNO || ""} / ${formatDate(header.INV_DATE)}`, 15);
+      drawRightLabel("No. Ref SJ", `${header.PO_NO || ""} ${header.PO_DATE && header.PO_DATE !== "0000-00-00" ? "/ " + formatDate(header.PO_DATE) : ""}`, 30);
+      drawRightLabel("No.", bukti_no || "", 45);
+      page.drawText(`Tgl Cetak : ${formatDate(now)}`, { x: 466, y: topY, size: 9, font });
+      page.drawText(`Pk. Cetak : ${now.toTimeString().substring(0, 8)}`, { x: 466, y: topY - 15, size: 9, font });
+      page.drawLine({ start: { x: 20, y: topY - 55 }, end: { x: width - 30, y: topY - 55 }, thickness: 1.2 });
+      page.drawText("Dengan Rincian Sbb:", { x: 25, y: topY - 70, size: 9, font });
+
+      currentY = topY - 85;
+      page.drawText("No", { x: 25, y: currentY, size: 9, font });
+      page.drawText("Prdcd - Nama Barang", { x: 50, y: currentY, size: 9, font });
+      page.drawText("Kuantitas", { x: 360, y: currentY, size: 9, font });
+      page.drawText("Jumlah", { x: 450, y: currentY, size: 9, font });
+      currentY -= 12;
     };
 
-    page.drawText("No. Ref Ba SK", { x: 264, y: topY, size: 9, font });
-    page.drawText(":", { x: 326, y: topY, size: 9, font });
-    page.drawText("/", { x: 387, y: topY, size: 9, font });
-    
-    drawRightLabel("No. Ref PB", `${header.INVNO || ""} / ${formatDate(header.INV_DATE)}`, 15);
-    drawRightLabel("No. Ref SJ", `${header.PO_NO || ""} ${header.PO_DATE && header.PO_DATE !== "0000-00-00" ? "/ " + formatDate(header.PO_DATE) : ""}`, 30);
-    drawRightLabel("No.", bukti_no || "", 45);
-
-    page.drawText(`Tgl Cetak : ${formatDate(now)}`, { x: 466, y: topY, size: 9, font });
-    page.drawText(`Pk. Cetak : ${now.toTimeString().substring(0, 8)}`, { x: 466, y: topY - 15, size: 9, font });
-
-    // Separator Line
-    page.drawLine({ start: { x: 20, y: topY - 55 }, end: { x: width - 30, y: topY - 55 }, thickness: 1.2 });
-
-    // Table Header
-    page.drawText("Dengan Rincian Sbb:", { x: 25, y: topY - 70, size: 9, font });
-    let currentY = topY - 85;
-    page.drawText("No", { x: 25, y: currentY, size: 9, font });
-    page.drawText("Prdcd - Nama Barang", { x: 50, y: currentY, size: 9, font });
-    page.drawText("Kuantitas", { x: 360, y: currentY, size: 9, font });
-    page.drawText("Jumlah", { x: 450, y: currentY, size: 9, font });
-
-    currentY -= 12;
+    drawPageHeader();
 
     // Table Content
     let no = 1;
     for (const d of details) {
-      if (currentY < 120) {
-        page.drawText("...lanjutan", { x: width - 80, y: currentY, size: 7, font });
-        // Simplified multi-page
-        break; 
+      if (currentY < 330) {
+        page.drawText("...lanjutan", { x: 510, y: currentY, size: 7, font });
+        drawPageHeader();
       }
 
       page.drawText(String(no), { x: 25, y: currentY, size: 9, font });
@@ -208,6 +220,7 @@ class CetakBpbService {
     }
 
     // Footer Totals
+    const { width } = page.getSize();
     currentY -= 6;
     page.drawText("Total:", { x: 25, y: currentY, size: 9, font });
     const totalTerima = details.reduce((a, c) => a + (Number(c.TERIMA) || 0), 0);
@@ -252,8 +265,7 @@ class CetakBpbService {
     });
 
     // Save
-    const pdfBytes = await pdfDoc.save();
-    fs.writeFileSync(outputPath, pdfBytes);
+    return pdfDoc.save();
   }
 }
 

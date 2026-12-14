@@ -24,6 +24,10 @@
         :is-processing="isProcessing"
         @process="handleProcess"
       />
+      <CetakBatchUploadCard
+        doc-type="nrb"
+        class="batch-card-wrapper"
+      />
     </div>
   </div>
 </template>
@@ -31,6 +35,7 @@
 <script setup>
 import { ref } from 'vue';
 import CetakNrbForm from './components/CetakNrbForm.vue';
+import CetakBatchUploadCard from '@/views/cetakBpb/components/CetakBatchUploadCard.vue';
 import cetakNrbService from '@/services/cetak-nrb.service';
 import { useToastService } from '@/utils/toast';
 

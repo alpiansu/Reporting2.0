@@ -4,9 +4,11 @@ import { fileURLToPath } from "url";
 import logger from "../../config/logger.js";
 import { apiResponse } from "../../utils/index.js";
 import cetakNrbService from "./cetak_nrb.service.js";
+import { batchCsvTemplate } from "../../utils/batch-print.helper.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const OUTPUT_DIR = path.join(__dirname, "../../output/nrb");
 
 export const processCetakNrb = async (req, res) => {
   try {
@@ -56,10 +58,48 @@ export const processCetakNrb = async (req, res) => {
   }
 };
 
+export const processBatchCetakNrb = async (req, res) => {
+  try {
+    if (!req.file || !req.file.buffer) {
+      return apiResponse.badRequest(res, "CSV file is required");
+    }
+    const source = ["store", "wrc"].includes(req.body.source) ? req.body.source : "wrc";
+    const username = req.user?.username || "system";
+
+    if (source === "store" && req.user?.role !== "superadmin") {
+      return apiResponse.error(res, "Direct store access is limited to superadmin", 403);
+    }
+
+    logger.info(`[cetak_nrb] Batch: source=${source}, user=${username}, bytes=${req.file.size}`);
+
+    const result = await cetakNrbService.processBatchCetakNrb(req.file.buffer, { source, username });
+    return apiResponse.success(res, result);
+  } catch (error) {
+    // Kesalahan validasi file (cap baris, duplikat, field kosong, tanggal) → 400.
+    const status = /Maksimal|Duplikat|kosong|tidak memiliki|format YYYY-MM-DD/i.test(error.message) ? 400 : 500;
+    logger.error(`[cetak_nrb] Batch error: ${error.message}`);
+    return apiResponse.error(res, error.message, status);
+  }
+};
+
+export const downloadTemplate = async (req, res) => {
+  res.setHeader("Content-Type", "text/csv; charset=utf-8");
+  res.setHeader("Content-Disposition", 'attachment; filename="template_cetak_nrb.csv"');
+  res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Expires", "0");
+  res.setHeader("Access-Control-Expose-Headers", "Content-Disposition");
+  return res.send(batchCsvTemplate());
+};
+
 export const downloadFile = async (req, res) => {
   try {
-    const { fileName } = req.params;
-    const filePath = path.join(__dirname, "../../output/nrb", fileName);
+    const fileName = path.basename(req.params.fileName || "");
+    // Kunci: hanya file di output/nrb dengan prefix NRB_ — cegah path traversal.
+    if (!fileName.startsWith("NRB_")) {
+      return apiResponse.notFound(res, "File not found");
+    }
+    const filePath = path.join(OUTPUT_DIR, fileName);
     if (!fs.existsSync(filePath)) {
       return apiResponse.notFound(res, "File not found");
     }

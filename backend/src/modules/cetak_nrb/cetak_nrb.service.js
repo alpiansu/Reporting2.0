@@ -10,6 +10,14 @@ import wrcBulananService from "../../services/wrc.service.js";
 import storeService from "../store/storeService.js";
 import jenisReturService from "../jenis-retur/jenis-retur.service.js";
 import MCabangService from "../m_cabang/m_cabang.service.js";
+import {
+  parseBatchCsv,
+  validateBatchRows,
+  runWithLimit,
+  buildSummaryCsv,
+  zipFilesToPath,
+  batchStamp,
+} from "../../utils/batch-print.helper.js";
 const mCabangService = new MCabangService();
 
 const __filename = fileURLToPath(import.meta.url);
@@ -22,8 +30,10 @@ class CetakNrbService {
   cleanupOutputDirectory() {
     try {
       if (fs.existsSync(OUTPUT_DIR)) {
+        // Hanya bersihkan PDF hasil cetak form; ZIP batch (download tertunda) harus tetap ada.
         const files = fs.readdirSync(OUTPUT_DIR);
         for (const file of files) {
+          if (!file.endsWith(".pdf")) continue;
           const filePath = path.join(OUTPUT_DIR, file);
           if (fs.statSync(filePath).isFile()) {
             fs.unlinkSync(filePath);
@@ -44,10 +54,10 @@ class CetakNrbService {
     return dbStore.createDbStore(storeInfo.dbHost);
   }
 
-  async getWrcPool(cabang) {
+  async getWrcPool(cabang, connectionLimit = 3) {
     const wrcService = new wrcBulananService();
     const wrcConfig = await wrcService.getConnWRC(cabang);
-    return mysql.createPool({ ...wrcConfig, connectionLimit: 3 });
+    return mysql.createPool({ ...wrcConfig, connectionLimit });
   }
 
   async fetchWrcHeader(pool, bukti_no, shop, tableDate) {
@@ -78,14 +88,30 @@ class CetakNrbService {
     return rows || [];
   }
 
-  resolveHeaderArgs(source, bukti_no, shop, tableDate) {
-    if (source === "wrc") return [shop, bukti_no, shop];
-    return [bukti_no];
+  /**
+   * Hitung tujuan retur dari detail NRB (jalur WRC).
+   * ISTYPE 'L' → toko/supplier tujuan; selain itu → nama DC dari m_cabang.
+   * Mengubah details (menambah nama_dc) sehingga konsisten dengan PDF.
+   */
+  async resolveWrcTujuanRetur(details) {
+    const firstDetail = details[0] || {};
+    const istype = String(firstDetail.ISTYPE || "").trim();
+    if (istype === "L") {
+      return `${firstDetail.TOKO || ""} - ${firstDetail.nama || ""}`;
+    }
+    const cabangData = await mCabangService.getCabangByCode(firstDetail.TOKO);
+    const namaDc = cabangData ? cabangData.namacab : "";
+    for (const d of details) d.nama_dc = namaDc;
+    return `${firstDetail.TOKO || ""} - ${namaDc || ""}`;
   }
 
-  resolveDetailArgs(source, bukti_no, shop, tableDate) {
-    if (source === "wrc") return [shop, bukti_no, shop];
-    return [bukti_no];
+  /** Hitung tujuan retur dari detail NRB (jalur DB toko). */
+  resolveStoreTujuanRetur(details) {
+    const firstDetail = details[0] || {};
+    const isL = String(firstDetail.ISTYPE || "").trim() === "L";
+    return isL
+      ? `${firstDetail.supco || ""} - ${firstDetail.nama || ""}`
+      : `${firstDetail.TOKO || ""} - ${firstDetail.nama_dc || ""}`;
   }
 
   async processCetakNrb({ cabang, store, bukti_no, source, tanggal, username }) {
@@ -107,6 +133,10 @@ class CetakNrbService {
     let wrcPool = null;
 
     try {
+      let header;
+      let details;
+      let tujuanRetur;
+
       if (source === "wrc") {
         if (!tanggal) throw new Error("Tanggal is required for WRC source");
         const tableDate = config.helpers.toTableDate(new Date(tanggal));
@@ -115,53 +145,28 @@ class CetakNrbService {
         }
 
         wrcPool = await this.getWrcPool(cabang);
-        const header = await this.fetchWrcHeader(wrcPool, bukti_no, store, tableDate);
+        header = await this.fetchWrcHeader(wrcPool, bukti_no, store, tableDate);
         if (!header) {
           throw new Error(`Bukti No ${bukti_no} tidak ditemukan di WRC toko ${store}`);
         }
-        const details = await this.fetchWrcDetails(wrcPool, bukti_no, store, tableDate);
-
-        const firstDetail = details[0] || {};
-        const istype = String(firstDetail.ISTYPE || "").trim();
-        const isL = istype === "L";
-
-        let tujuanRetur;
-        if (isL) {
-          tujuanRetur = `${firstDetail.TOKO || ""} - ${firstDetail.nama || ""}`;
-        } else {
-          const cabangData = await mCabangService.getCabangByCode(firstDetail.TOKO);
-          const namaDc = cabangData ? cabangData.namacab : "";
-          for (const d of details) d.nama_dc = namaDc;
-          tujuanRetur = `${firstDetail.TOKO || ""} - ${namaDc || ""}`;
-        }
-
-        const outName = `NRB_${store}_${bukti_no}.pdf`;
-        const outPath = path.join(OUTPUT_DIR, outName);
-        fs.mkdirSync(OUTPUT_DIR, { recursive: true });
-        await this.generatePdfFile(store, bukti_no, header, details, outPath, { tujuanRetur });
-        return { success: true, filePath: outPath, fileName: outName };
+        details = await this.fetchWrcDetails(wrcPool, bukti_no, store, tableDate);
+        tujuanRetur = await this.resolveWrcTujuanRetur(details);
       } else {
         storePool = await this.getStorePool(store);
-        const header = await this.fetchStoreHeader(storePool, bukti_no);
+        header = await this.fetchStoreHeader(storePool, bukti_no);
         if (!header) {
           throw new Error(`Bukti No ${bukti_no} tidak ditemukan di toko ${store}`);
         }
-        const details = await this.fetchStoreDetails(storePool, bukti_no);
-
-        const firstDetail = details[0] || {};
-        const istype = String(firstDetail.ISTYPE || "").trim();
-        const isL = istype === "L";
-
-        const tujuanRetur = isL
-          ? `${firstDetail.supco || ""} - ${firstDetail.nama || ""}`
-          : `${firstDetail.TOKO || ""} - ${firstDetail.nama_dc || ""}`;
-
-        const outName = `NRB_${store}_${bukti_no}.pdf`;
-        const outPath = path.join(OUTPUT_DIR, outName);
-        fs.mkdirSync(OUTPUT_DIR, { recursive: true });
-        await this.generatePdfFile(store, bukti_no, header, details, outPath, { tujuanRetur });
-        return { success: true, filePath: outPath, fileName: outName };
+        details = await this.fetchStoreDetails(storePool, bukti_no);
+        tujuanRetur = this.resolveStoreTujuanRetur(details);
       }
+
+      const outName = `NRB_${store}_${bukti_no}.pdf`;
+      const outPath = path.join(OUTPUT_DIR, outName);
+      const pdfBytes = await this.generatePdfFile(store, bukti_no, header, details, { tujuanRetur });
+      fs.mkdirSync(OUTPUT_DIR, { recursive: true });
+      fs.writeFileSync(outPath, pdfBytes);
+      return { success: true, filePath: outPath, fileName: outName };
     } catch (error) {
       logger.error(`[cetak_nrb] Processing failed: ${error.message}`);
       throw error;
@@ -171,7 +176,171 @@ class CetakNrbService {
     }
   }
 
-  async generatePdfFile(kdtk, bukti_no, header, details, outputPath, { tujuanRetur }) {
+  /**
+   * Cetak batch NRB via CSV (sumber WRC atau DB toko, dipilih di form).
+   * Baris gagal tetap graceful — masuk laporan, batch selesai.
+   * @returns {Object} { fileName, total, success, failed, failures }
+   */
+  async processBatchCetakNrb(csvBuffer, { source = "wrc", username }) {
+    const { maxRows, concurrencyLimit } = config.batchProcessing;
+    const records = await parseBatchCsv(csvBuffer);
+
+    // NRB toTableDate(config) menerima Date, bukan string; wrapper ini memvalidasi
+    // format YYYY-MM-DD sebelum konversi, supaya tanggal invalid tidak lolos.
+    const strToTableDate = (s) => {
+      if (typeof s !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+      const t = config.helpers.toTableDate(new Date(`${s}T00:00:00`));
+      return TABLE_DATE_REGEX.test(t) ? t : null;
+    };
+
+    const { ok, errors, rows } = validateBatchRows(records, {
+      toTableDate: strToTableDate,
+      source,
+      maxRows,
+    });
+    if (!ok) {
+      throw new Error(errors.join(" | "));
+    }
+
+    const wrcRows = source === "wrc" ? rows : [];
+    const storeRows = source === "store" ? rows : [];
+    const kdcabMap = new Map();
+    if (wrcRows.length > 0) {
+      const unique = [...new Set(wrcRows.map((r) => r.kdtk))];
+      const stores = await storeService.getStoresByCodes(unique);
+      for (const s of stores) {
+        const b = String(s.branch || "").trim().toUpperCase();
+        if (b) kdcabMap.set(s.storeCode, b);
+      }
+    }
+
+    const results = new Map();
+
+    // Stage A: baris DB toko
+    for (const row of storeRows) {
+      results.set(row.line, { ...row, kdcab: "", status: "SUKSES", message: "" });
+    }
+    await runWithLimit(storeRows, concurrencyLimit, async (row) => {
+      const res = results.get(row.line);
+      const storeObj = await storeService.getStoreByCode(row.kdtk);
+      if (!storeObj) {
+        res.status = "GAGAL";
+        res.message = `Toko ${row.kdtk} tidak ditemukan`;
+        return;
+      }
+      let pool;
+      try {
+        pool = await this.getStorePool(storeObj.storeCode);
+        const header = await this.fetchStoreHeader(pool, row.buktiNo);
+        if (!header) {
+          res.status = "GAGAL";
+          res.message = `Bukti No ${row.buktiNo} tidak ditemukan di toko ${row.kdtk}`;
+          return;
+        }
+        const details = await this.fetchStoreDetails(pool, row.buktiNo);
+        const tujuanRetur = this.resolveStoreTujuanRetur(details);
+        const pdfBytes = await this.generatePdfFile(row.kdtk, row.buktiNo, header, details, { tujuanRetur });
+        res.pdfFile = `NRB_${row.kdtk}_${row.buktiNo}.pdf`;
+        res.pdfBytes = pdfBytes;
+      } catch (error) {
+        res.status = "GAGAL";
+        res.message = error.message;
+      } finally {
+        if (pool) await pool.end().catch(() => {});
+      }
+    });
+
+    // Stage B: baris WRC — per group (kdcab, tanggal) satu pool, isi paralel.
+    if (wrcRows.length > 0) {
+      const groups = new Map();
+      for (const row of wrcRows) {
+        const kdcab = kdcabMap.get(row.kdtk);
+        results.set(row.line, { ...row, kdcab: kdcab || "", status: "SUKSES", message: "" });
+        if (!kdcab) {
+          const res = results.get(row.line);
+          res.status = "GAGAL";
+          res.message = `Cabang (KDCAB) untuk toko ${row.kdtk} tidak ditemukan di master`;
+          continue;
+        }
+        const tableDate = strToTableDate(row.tanggal); // sudah divalidasi di atas, tidak mungkin null
+        const key = `${kdcab}|${tableDate}`;
+        if (!groups.has(key)) groups.set(key, { kdcab, tableDate, rows: [] });
+        groups.get(key).rows.push(row);
+      }
+
+      for (const group of groups.values()) {
+        let pool;
+        try {
+          pool = await this.getWrcPool(group.kdcab, 5);
+        } catch (error) {
+          // Kegagalan koneksi WRC level group tidak boleh menjatuhkan seluruh batch.
+          logger.error(`[cetak_nrb] WRC group ${group.kdcab} gagal buka pool: ${error.message}`);
+          for (const row of group.rows) {
+            const res = results.get(row.line);
+            res.status = "GAGAL";
+            res.message = `Gagal koneksi WRC cabang ${group.kdcab}: ${error.message}`;
+          }
+          continue;
+        }
+        try {
+          await runWithLimit(group.rows, 5, async (row) => {
+            const res = results.get(row.line);
+            try {
+              const header = await this.fetchWrcHeader(pool, row.buktiNo, row.kdtk, group.tableDate);
+              if (!header) {
+                res.status = "GAGAL";
+                res.message = `Bukti No ${row.buktiNo} tidak ditemukan di WRC toko ${row.kdtk}`;
+                return;
+              }
+              const details = await this.fetchWrcDetails(pool, row.buktiNo, row.kdtk, group.tableDate);
+              const tujuanRetur = await this.resolveWrcTujuanRetur(details);
+              const pdfBytes = await this.generatePdfFile(row.kdtk, row.buktiNo, header, details, { tujuanRetur });
+              res.pdfFile = `NRB_${row.kdtk}_${row.buktiNo}.pdf`;
+              res.pdfBytes = pdfBytes;
+            } catch (error) {
+              res.status = "GAGAL";
+              res.message = error.message;
+            }
+          });
+        } finally {
+          if (pool) await pool.end().catch(() => {});
+        }
+      }
+    }
+
+    const allResults = [...results.values()];
+    for (const r of allResults) {
+      if (r.status === "SUKSES" && !r.pdfFile) {
+        r.status = "GAGAL";
+        r.message = r.message || "PDF tidak berhasil dibuat";
+      }
+    }
+    const successCount = allResults.filter((r) => r.status === "SUKSES" && r.pdfFile).length;
+
+    const files = allResults
+      .filter((r) => r.pdfBytes)
+      .map((r) => ({ name: r.pdfFile, buffer: r.pdfBytes }));
+    files.push({ name: "Riwayat_Batch.csv", buffer: Buffer.from(buildSummaryCsv(allResults)) });
+
+    fs.mkdirSync(OUTPUT_DIR, { recursive: true });
+    const fileName = `NRB_BATCH_${batchStamp()}.zip`;
+    await zipFilesToPath(files, path.join(OUTPUT_DIR, fileName));
+
+    logger.info(`[cetak_nrb] Batch done by ${username}: ${successCount}/${allResults.length} sukses, zip=${fileName}`);
+
+    return {
+      fileName,
+      total: allResults.length,
+      success: successCount,
+      failed: allResults.length - successCount,
+      failures: allResults
+        .filter((r) => r.status === "GAGAL")
+        .map((r) => ({ line: r.line, kdtk: r.kdtk, buktiNo: r.buktiNo, reason: r.message })),
+    };
+  }
+
+  /** Generate PDF NRB, mengembalikan byte buffer (penyimpanan file/ZIP ditentukan caller). */
+  async generatePdfFile(kdtk, bukti_no, header, details, { tujuanRetur }) {
     const pdfDoc = await PDFDocument.create();
     const L = config.layout;
     const FS = L.FONT_SIZE;
@@ -420,7 +589,7 @@ class CetakNrbService {
     drawSignatureBlock("Disetujui", "Chief Of Store/Asst.", block3X);
 
     const pdfBytes = await pdfDoc.save();
-    fs.writeFileSync(outputPath, pdfBytes);
+    return pdfBytes;
   }
 }
 

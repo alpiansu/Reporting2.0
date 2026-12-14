@@ -1,4 +1,11 @@
 const NRB_CONFIG = {
+  parallelProcessing: {
+    concurrencyLimit: 5,
+  },
+  batchProcessing: {
+    maxRows: 200,
+    concurrencyLimit: 5,
+  },
   queries: {
     wrcHeader: `
       SELECT

@@ -7,6 +7,10 @@ export default {
   parallelProcessing: {
     concurrencyLimit: 5,
   },
+  batchProcessing: {
+    maxRows: 200,
+    concurrencyLimit: 5,
+  },
   helpers: {
     toTableDate(value) {
       if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {

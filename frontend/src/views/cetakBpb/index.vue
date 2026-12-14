@@ -29,6 +29,10 @@
             :is-processing="isProcessingBpb"
             @process="handleProcessBpb"
           />
+          <CetakBatchUploadCard
+            doc-type="bpb"
+            style="margin-top: 1rem;"
+          />
         </TabPanel>
         <TabPanel>
           <template #header>
@@ -37,6 +41,10 @@
           <CetakNrbForm
             :is-processing="isProcessingNrb"
             @process="handleProcessNrb"
+          />
+          <CetakBatchUploadCard
+            doc-type="nrb"
+            style="margin-top: 1rem;"
           />
         </TabPanel>
       </TabView>
@@ -49,6 +57,7 @@ import { ref } from 'vue';
 import TabView from 'primevue/tabview';
 import TabPanel from 'primevue/tabpanel';
 import CetakBpbForm from './components/CetakBpbForm.vue';
+import CetakBatchUploadCard from './components/CetakBatchUploadCard.vue';
 import CetakNrbForm from '@/views/cetakNrb/components/CetakNrbForm.vue';
 import cetakBpbService from '@/services/cetak-bpb.service';
 import cetakNrbService from '@/services/cetak-nrb.service';

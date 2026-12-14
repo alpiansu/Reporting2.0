@@ -6,7 +6,16 @@ import dbStore from "../../config/db_store.js";
 import storeService from "../store/storeService.js";
 import WrcBulananService from "../../services/wrc.service.js";
 import MCabangService from "../m_cabang/m_cabang.service.js";
+import {
+  parseBatchCsv,
+  validateBatchRows,
+  runWithLimit,
+  buildSummaryCsv,
+  zipFilesToBuffer,
+  batchStamp,
+} from "../../utils/batch-print.helper.js";
 
+const wrcService = new WrcBulananService();
 const mCabangService = new MCabangService();
 
 class CetakBpbService {
@@ -97,34 +106,218 @@ class CetakBpbService {
   async processWrcBpb(cabang, store, bukti_no, tableDate) {
     let pool;
     try {
-      const wrcService = new WrcBulananService();
-      const wrcConfig = await wrcService.getConnWRC(cabang);
-      pool = mysql.createPool({ ...wrcConfig, connectionLimit: 3 });
-
-      const [headerRows] = await pool.query(config.queries.wrcHeader(tableDate), [
-        store,
-        bukti_no,
-        store,
-      ]);
-      if (!headerRows || headerRows.length === 0) {
-        return { success: false, error: `Bukti No ${bukti_no} tidak ditemukan di WRC toko ${store}` };
-      }
-
-      const header = headerRows[0];
-      // Nama counterparty non-supplier (kode cabang, awalan G) tidak ada di WRC —
-      // ambil dari m_cabang milik kita (pola sama dengan cetak_nrb).
-      if (!header.NAMA && header.SUPCO) {
-        const cabang = await mCabangService.getCabangByCode(header.SUPCO);
-        if (cabang) header.NAMA = cabang.namacab;
-      }
-
-      const [details] = await pool.query(config.queries.wrcDetail(tableDate), [bukti_no, store]);
-      return { success: true, header, details: details || [] };
+      pool = await this.getWrcPool(cabang);
+      const data = await this.queryWrcBpb(pool, store, bukti_no, tableDate);
+      if (!data.header) return { success: false, error: `Bukti No ${bukti_no} tidak ditemukan di WRC toko ${store}` };
+      return { success: true, ...data };
     } catch (error) {
       return { success: false, error: error.message };
     } finally {
       if (pool) await pool.end();
     }
+  }
+
+  /** Ambil pool WRC (dipakai alur single & batch, connectionLimit per group batch). */
+  async getWrcPool(cabang, connectionLimit = 3) {
+    const wrcConfig = await wrcService.getConnWRC(cabang);
+    return mysql.createPool({ ...wrcConfig, connectionLimit });
+  }
+
+  /** Inti query WRC yang menerima pool — dipakai alur form (pool sendiri) dan batch (pool per group). */
+  async queryWrcBpb(pool, store, bukti_no, tableDate) {
+    const [headerRows] = await pool.query(config.queries.wrcHeader(tableDate), [
+      store,
+      bukti_no,
+      store,
+    ]);
+    if (!headerRows || headerRows.length === 0) {
+      return { header: null, details: [] };
+    }
+
+    const header = headerRows[0];
+    // Nama counterparty non-supplier (kode cabang, awalan G) tidak ada di WRC —
+    // ambil dari m_cabang milik kita (pola sama dengan cetak_nrb).
+    if (!header.NAMA && header.SUPCO) {
+      const cabang = await mCabangService.getCabangByCode(header.SUPCO);
+      if (cabang) header.NAMA = cabang.namacab;
+    }
+
+    const [details] = await pool.query(config.queries.wrcDetail(tableDate), [bukti_no, store]);
+    return { header, details: details || [] };
+  }
+
+  /**
+   * Cetak batch via CSV (sumber WRC atau DB toko, dipilih di form).
+   * Baris gagal (bukti tak ditemukan) tetap graceful — masuk laporan, batch selesai.
+   * @returns {Object} { fileName, total, success, failed, failures }
+   */
+  async processBatchCetakBpb(csvBuffer, { source = "wrc", username }) {
+    const { maxRows, concurrencyLimit } = config.batchProcessing;
+    const records = await parseBatchCsv(csvBuffer);
+
+    const { ok, errors, rows } = validateBatchRows(records, {
+      toTableDate: config.helpers.toTableDate,
+      source,
+      maxRows,
+    });
+    if (!ok) {
+      throw new Error(errors.join(" | "));
+    }
+
+    // Resolve KDCAB per toko untuk sumber WRC; gagal resolve = baris-barisnya gagal.
+    const wrcRows = source === "wrc" ? rows : [];
+    const storeRows = source === "store" ? rows : [];
+    const kdcabMap = new Map();
+    if (wrcRows.length > 0) {
+      const unique = [...new Set(wrcRows.map((r) => r.kdtk))];
+      const stores = await storeService.getStoresByCodes(unique);
+      for (const s of stores) {
+        const b = String(s.branch || "").trim().toUpperCase();
+        if (b) kdcabMap.set(s.storeCode, b);
+      }
+    }
+
+    const results = new Map(); // row.line → hasil
+
+    // Stage A: baris DB toko — koneksi per toko, concurrency = concurrencyLimit.
+    for (const row of storeRows) {
+      results.set(row.line, { ...row, kdcab: "", status: "SUKSES", message: "" });
+    }
+    await runWithLimit(storeRows, concurrencyLimit, async (row) => {
+      const res = results.get(row.line);
+      const storeObj = await storeService.getStoreByCode(row.kdtk);
+      if (!storeObj) {
+        res.status = "GAGAL";
+        res.message = `Toko ${row.kdtk} tidak ditemukan`;
+        return;
+      }
+      try {
+        const storeInfo = await storeService.getStoreIPHost(storeObj.storeCode);
+        if (!storeInfo || !storeInfo.dbHost) {
+          res.status = "GAGAL";
+          res.message = "Store IP not found";
+          return;
+        }
+        const pool = await dbStore.createDbStore(storeInfo.dbHost);
+        try {
+          const [headerRows] = await pool.query(config.queries.header, [row.buktiNo]);
+          if (!headerRows || headerRows.length === 0) {
+            res.status = "GAGAL";
+            res.message = `Bukti No ${row.buktiNo} tidak ditemukan di toko ${row.kdtk}`;
+            return;
+          }
+          const [details] = await pool.query(config.queries.detail, [row.buktiNo]);
+          const pdfBytes = await this.generatePdfFile(
+            storeObj.storeCode,
+            row.buktiNo,
+            headerRows[0],
+            details || [],
+          );
+          res.pdfFile = `BPB_${row.kdtk}_${row.buktiNo}.pdf`;
+          res.pdfBytes = pdfBytes;
+        } finally {
+          await pool.end();
+        }
+      } catch (error) {
+        res.status = "GAGAL";
+        res.message = error.message;
+      }
+    });
+
+    // Stage B: baris WRC — per group (kdcab, tanggal) satu pool connectionLimit:5,
+    // isi group jalan paralel. Group selesai → pool di-close, group berikutnya.
+    if (wrcRows.length > 0) {
+      const groups = new Map();
+      for (const row of wrcRows) {
+        const kdcab = kdcabMap.get(row.kdtk);
+        results.set(row.line, { ...row, kdcab: kdcab || "", status: "SUKSES", message: "" });
+        if (!kdcab) {
+          const res = results.get(row.line);
+          res.status = "GAGAL";
+          res.message = `Cabang (KDCAB) untuk toko ${row.kdtk} tidak ditemukan di master`;
+          continue;
+        }
+        const tableDate = config.helpers.toTableDate(row.tanggal);
+        const key = `${kdcab}|${tableDate}`;
+        if (!groups.has(key)) groups.set(key, { kdcab, tableDate, rows: [] });
+        groups.get(key).rows.push(row);
+      }
+
+      for (const group of groups.values()) {
+        let pool;
+        try {
+          pool = await this.getWrcPool(group.kdcab, 5);
+        } catch (error) {
+          // Kegagalan koneksi WRC level group (cabang tanpa konfig WRC / EDP down)
+          // tidak boleh menjatuhkan seluruh batch — semua baris group ini ditandai gagal, group lanjut.
+          logger.error(`[cetak_bpb] WRC group ${group.kdcab} gagal buka pool: ${error.message}`);
+          for (const row of group.rows) {
+            const res = results.get(row.line);
+            res.status = "GAGAL";
+            res.message = `Gagal koneksi WRC cabang ${group.kdcab}: ${error.message}`;
+          }
+          continue;
+        }
+        try {
+          await runWithLimit(group.rows, 5, async (row) => {
+            const res = results.get(row.line);
+            try {
+              const data = await this.queryWrcBpb(pool, row.kdtk, row.buktiNo, group.tableDate);
+              if (!data.header) {
+                res.status = "GAGAL";
+                res.message = `Bukti No ${row.buktiNo} tidak ditemukan di WRC toko ${row.kdtk}`;
+                return;
+              }
+              const pdfBytes = await this.generatePdfFile(
+                row.kdtk,
+                row.buktiNo,
+                data.header,
+                data.details,
+              );
+              res.pdfFile = `BPB_${row.kdtk}_${row.buktiNo}.pdf`;
+              res.pdfBytes = pdfBytes;
+            } catch (error) {
+              res.status = "GAGAL";
+              res.message = error.message;
+            }
+          });
+        } finally {
+          if (pool) await pool.end();
+        }
+      }
+    }
+
+    const allResults = [...results.values()];
+    const successCount = allResults.filter((r) => r.status === "SUKSES" && r.pdfFile).length;
+    // Baris SUKSES tanpa PDF = bug internal, anggap gagal agar tidak hilang dari laporan.
+    for (const r of allResults) {
+      if (r.status === "SUKSES" && !r.pdfFile) {
+        r.status = "GAGAL";
+        r.message = r.message || "PDF tidak berhasil dibuat";
+      }
+    }
+
+    const files = allResults
+      .filter((r) => r.pdfBytes)
+      .map((r) => ({ name: r.pdfFile, buffer: r.pdfBytes }));
+    files.push({ name: "Riwayat_Batch.csv", buffer: Buffer.from(buildSummaryCsv(allResults)) });
+
+    const zipBuffer = await zipFilesToBuffer(files);
+
+    logger.info(
+      `[cetak_bpb] Batch done by ${username}: ${successCount}/${allResults.length} sukses`,
+    );
+
+    return {
+      fileName: `BPB_BATCH_${batchStamp()}.zip`,
+      zipBuffer,
+      total: allResults.length,
+      success: successCount,
+      failed: allResults.length - successCount,
+      failures: allResults
+        .filter((r) => r.status === "GAGAL")
+        .map((r) => ({ line: r.line, kdtk: r.kdtk, buktiNo: r.buktiNo, reason: r.message })),
+    };
   }
 
   /**

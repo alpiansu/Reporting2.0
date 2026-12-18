@@ -637,6 +637,22 @@
                 <span class="cell-date">{{ formatDate(data.updtime) }}</span>
               </template>
             </Column>
+
+            <!-- Aksi Cek Fisik Spesifik Toko -->
+            <Column header="Aksi" style="width: 90px; text-align: center;">
+              <template #body="{ data }">
+                <Button
+                  v-if="data.status === 'DATA_NOK' || data.status === 'TIDAK_ADA'"
+                  icon="pi pi-server"
+                  class="p-button-rounded p-button-text p-button-sm p-button-info"
+                  v-tooltip.top="`Cek fisik ${formatCode(data.kdtk)}`"
+                  :loading="storeCheckingKdtk === data.kdtk"
+                  :disabled="Boolean(storeCheckingKdtk)"
+                  @click="runSingleStoreCheck(data)"
+                />
+                <span v-else class="text-400 text-xs">—</span>
+              </template>
+            </Column>
           </DataTable>
 
           <!-- DataTable Audit Toko Harian (dengan row expansion) -->
@@ -750,6 +766,22 @@
               </template>
             </Column>
 
+            <!-- Aksi Cek Fisik Spesifik Toko -->
+            <Column header="Aksi" style="width: 90px; text-align: center;">
+              <template #body="{ data }">
+                <Button
+                  v-if="data.status === 'KURANG_TANGGAL' || data.status === 'TIDAK_ADA'"
+                  icon="pi pi-server"
+                  class="p-button-rounded p-button-text p-button-sm p-button-info"
+                  v-tooltip.top="`Cek fisik ${formatCode(data.kdtk)}`"
+                  :loading="storeCheckingKdtk === data.kdtk"
+                  :disabled="Boolean(storeCheckingKdtk)"
+                  @click="runSingleStoreCheck(data)"
+                />
+                <span v-else class="text-400 text-xs">—</span>
+              </template>
+            </Column>
+
             <!-- Row Expansion: Rincian Detail Tanggal Kurang -->
             <template #expansion="{ data: store }">
               <div class="audit-expansion-panel">
@@ -831,6 +863,184 @@
 
       </transition>
     </div>
+
+    <!-- Modal Cek Fisik Spesifik Toko (Konfirmasi Path -> Hasil & Simpan) -->
+    <Dialog
+      v-model:visible="storeCheckDialogVisible"
+      modal
+      :style="{ width: '92vw', maxWidth: '820px' }"
+      :closable="!storeCheckLoading && !storeCheckSaving"
+      class="detail-dialog store-check-dialog"
+    >
+      <template #header>
+        <div class="sc-header">
+          <div class="flex align-items-center gap-3">
+            <div class="dialog-icon-wrap" :class="{ 'dialog-icon-wrap--warning': type === 'bulanan' }">
+              <i class="pi pi-server text-xl"></i>
+            </div>
+            <div>
+              <div class="text-lg font-bold dialog-header-title">
+                Cek Fisik Toko — {{ formatCode(storeCheckTarget?.kdtk) }}
+              </div>
+              <div class="text-xs dialog-header-subtitle">
+                <span class="font-semibold">{{ storeCheckTarget?.nama_toko || '—' }}</span>
+                <span> • Periode </span>
+                <span class="font-mono font-semibold">{{ storeCheckPeriodeYyyyMm }}</span>
+              </div>
+            </div>
+          </div>
+          <div class="sc-conn-pills">
+            <span class="sc-conn-pill">
+              <i class="pi pi-link"></i>
+              <span>{{ storeCheckMethodLabel }}</span>
+            </span>
+            <span class="sc-conn-pill font-mono">
+              <i class="pi pi-desktop"></i>
+              <span>{{ storeCheckConfig?.host || '—' }}</span>
+            </span>
+          </div>
+        </div>
+      </template>
+
+      <div class="sc-body">
+        <!-- Panel Konfirmasi Path -->
+        <section class="sc-path-panel">
+          <label class="sc-path-label" for="sc-path-input">
+            Path Folder Backup ({{ type }})
+          </label>
+          <div class="sc-path-row">
+            <div class="sc-path-input-wrap">
+              <i class="pi pi-folder sc-path-icon"></i>
+              <InputText
+                id="sc-path-input"
+                v-model="storeCheckPath"
+                placeholder="Masukkan path folder backup untuk periode ini"
+                class="sc-path-input font-mono"
+                :disabled="storeCheckLoading || storeCheckSaving"
+                @keyup.enter="executeSingleStoreCheck"
+              />
+            </div>
+            <Button
+              label="Proses Cek Fisik"
+              icon="pi pi-search"
+              class="sc-action-btn"
+              :loading="storeCheckLoading"
+              :disabled="!storeCheckPath.trim() || storeCheckSaving"
+              @click="executeSingleStoreCheck"
+            />
+          </div>
+          <div class="sc-path-hint">
+            <i class="pi pi-info-circle"></i>
+            <span>
+              Sesuaikan path jika lokasi folder periode <strong>{{ storeCheckPeriodeYyyyMm }}</strong> berbeda dari path tersimpan.
+            </span>
+          </div>
+        </section>
+
+        <!-- State Loading -->
+        <div v-if="storeCheckLoading" class="sc-state-box">
+          <i class="pi pi-spin pi-spinner text-xl text-primary"></i>
+          <div>
+            <div class="font-semibold">Memindai file fisik untuk toko {{ formatCode(storeCheckTarget?.kdtk) }}...</div>
+            <div class="text-xs text-color-secondary">
+              Mengecek {{ storeCheckPath }} melalui {{ storeCheckMethodLabel }}.
+            </div>
+          </div>
+        </div>
+
+        <!-- Hasil Audit Fisik vs Server -->
+        <section v-else-if="storeCheckPreview" class="sc-results">
+          <div class="audit-scorecards">
+            <div class="audit-card audit-card--total">
+              <div class="audit-card__icon"><i class="pi pi-file"></i></div>
+              <div class="audit-card__body">
+                <span class="audit-card__label">File Fisik</span>
+                <span class="audit-card__val">{{ formatNumber(storeCheckPreview.summary.physicalTotal) }}</span>
+              </div>
+            </div>
+            <div class="audit-card audit-card--lengkap">
+              <div class="audit-card__icon"><i class="pi pi-plus-circle"></i></div>
+              <div class="audit-card__body">
+                <span class="audit-card__label">Bertambah (+)</span>
+                <span class="audit-card__val">{{ formatNumber(storeCheckPreview.summary.newCount) }}</span>
+              </div>
+            </div>
+            <div class="audit-card audit-card--kurang">
+              <div class="audit-card__icon"><i class="pi pi-exclamation-triangle"></i></div>
+              <div class="audit-card__body">
+                <span class="audit-card__label">Berkurang (-)</span>
+                <span class="audit-card__val">{{ formatNumber(storeCheckPreview.summary.missingFromPhysicalCount) }}</span>
+              </div>
+            </div>
+            <div class="audit-card audit-card--tidakada">
+              <div class="audit-card__icon"><i class="pi pi-database"></i></div>
+              <div class="audit-card__body">
+                <span class="audit-card__label">Server (Existing)</span>
+                <span class="audit-card__val">{{ formatNumber(storeCheckPreview.summary.serverTotal) }}</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="sc-table-wrap">
+            <DataTable
+              :value="storeCheckPreview.diffItems || []"
+              size="small"
+              stripedRows
+              paginator
+              :rows="8"
+              emptyMessage="Tidak ada file fisik ditemukan untuk toko ini."
+              class="datatable-dialog"
+            >
+              <Column v-if="storeCheckPreview.type === 'harian'" field="tanggal" header="Tanggal" sortable style="width: 120px">
+                <template #body="{ data: row }">
+                  <span class="font-mono">{{ row.tanggal }}</span>
+                </template>
+              </Column>
+              <Column v-else field="jenis_file" header="Jenis" style="width: 90px" />
+              <Column field="name" header="Nama File">
+                <template #body="{ data: row }">
+                  <span class="font-mono text-sm">{{ row.name }}</span>
+                </template>
+              </Column>
+              <Column field="diffStatus" header="Status" style="width: 130px; text-align: center;">
+                <template #body="{ data: row }">
+                  <Tag
+                    :value="row.diffStatus === 'BARU' ? '+ Bertambah' : (row.diffStatus === 'KURANG' ? '- Berkurang' : 'Sesuai')"
+                    :severity="row.diffStatus === 'BARU' ? 'info' : (row.diffStatus === 'KURANG' ? 'danger' : 'success')"
+                  />
+                </template>
+              </Column>
+            </DataTable>
+          </div>
+        </section>
+
+        <!-- Empty hint sebelum proses -->
+        <div v-else class="sc-state-box">
+          <i class="pi pi-sliders-h text-lg"></i>
+          <span>Pastikan path di atas sudah sesuai, lalu klik <strong>Proses Cek Fisik</strong>.</span>
+        </div>
+      </div>
+
+      <template #footer>
+        <div class="sc-footer">
+          <Button
+            label="Tutup"
+            icon="pi pi-times"
+            class="p-button-text p-button-secondary"
+            :disabled="storeCheckLoading || storeCheckSaving"
+            @click="storeCheckDialogVisible = false"
+          />
+          <Button
+            label="Simpan & Perbarui Audit"
+            icon="pi pi-save"
+            class="p-button-success sc-action-btn"
+            :loading="storeCheckSaving"
+            :disabled="!storeCheckPreview || storeCheckLoading"
+            @click="commitSingleStoreCheck"
+          />
+        </div>
+      </template>
+    </Dialog>
   </Dialog>
 </template>
 
@@ -1135,6 +1345,111 @@ const auditSearch = ref('');
 const auditStatusFilter = ref('ALL');
 const auditExpandedRows = ref({});
 const previousViewMode = ref('resume');
+const storeCheckingKdtk = ref('');
+const storeCheckDialogVisible = ref(false);
+const storeCheckTarget = ref(null);
+const storeCheckConfig = ref(null);
+const storeCheckPath = ref('');
+const storeCheckLoading = ref(false);
+const storeCheckPreview = ref(null);
+const storeCheckSaving = ref(false);
+
+const storeCheckPeriodeYyyyMm = computed(() => {
+  if (auditYear.value && auditYymm.value?.length === 4) {
+    return `${auditYear.value}-${auditYymm.value.substring(2, 4)}`;
+  }
+  return String(auditPeriode.value || '').substring(0, 7);
+});
+
+const storeCheckMethodLabel = computed(() => {
+  const cfg = storeCheckConfig.value;
+  if (!cfg) return 'Config Tersimpan';
+  if (cfg.method === 'SSH' && cfg.os === 'WINDOWS' && cfg.useSmb) return 'SSH + SMB Mount';
+  if (cfg.method === 'SSH') return `SSH (${cfg.os || 'LINUX'})`;
+  return 'FTP';
+});
+
+const runSingleStoreCheck = async (storeRow) => {
+  if (!props.cabang || !auditPeriode.value || !storeRow?.kdtk) return;
+  storeCheckingKdtk.value = storeRow.kdtk;
+  storeCheckTarget.value = storeRow;
+  storeCheckPreview.value = null;
+  try {
+    const res = await rekapBackupService.getManualCheckConfig(props.cabang);
+    const cfg = res?.data;
+    if (!cfg || cfg.source !== 'saved') {
+      toast.add({
+        severity: 'warn',
+        summary: 'Konfigurasi Belum Ada',
+        detail: `Konfigurasi FTP/SSH cabang ${props.cabang} belum tersimpan. Jalankan Cek Mandiri dari tabel utama dulu.`,
+        life: 4500,
+      });
+      return;
+    }
+    storeCheckConfig.value = cfg;
+    const isSmb = cfg.method === 'SSH' && cfg.os === 'WINDOWS' && cfg.useSmb;
+    storeCheckPath.value = isSmb
+      ? (cfg.smbPath || '')
+      : (props.type === 'harian' ? (cfg.pathHarian || '') : (cfg.pathBulanan || ''));
+    storeCheckDialogVisible.value = true;
+  } catch (err) {
+    const msg = err?.response?.data?.message || err.message || 'Gagal memuat konfigurasi cabang';
+    toast.add({ severity: 'error', summary: 'Gagal Memuat Config', detail: msg, life: 4500 });
+  } finally {
+    storeCheckingKdtk.value = '';
+  }
+};
+
+const executeSingleStoreCheck = async () => {
+  if (!props.cabang || !storeCheckTarget.value?.kdtk) return;
+  const kdtk = formatCode(storeCheckTarget.value.kdtk);
+  const cfg = storeCheckConfig.value || {};
+  const isSmb = cfg.method === 'SSH' && cfg.os === 'WINDOWS' && cfg.useSmb;
+  storeCheckLoading.value = true;
+  storeCheckPreview.value = null;
+  try {
+    const res = await rekapBackupService.previewManualCheck({
+      cabang: props.cabang,
+      type: props.type,
+      periode: storeCheckPeriodeYyyyMm.value,
+      targetKdtk: kdtk,
+      useSavedConfig: true,
+      connection: isSmb ? { smbPath: storeCheckPath.value } : { path: storeCheckPath.value },
+    });
+    storeCheckPreview.value = res.data;
+  } catch (err) {
+    const msg = err?.response?.data?.message || err.message || `Gagal mengecek fisik toko ${kdtk}`;
+    toast.add({ severity: 'error', summary: 'Gagal Cek Fisik', detail: msg, life: 5000 });
+  } finally {
+    storeCheckLoading.value = false;
+  }
+};
+
+const commitSingleStoreCheck = async () => {
+  if (!storeCheckPreview.value) return;
+  storeCheckSaving.value = true;
+  try {
+    await rekapBackupService.commitManualCheck({
+      cabang: props.cabang,
+      type: storeCheckPreview.value.type,
+      periode: storeCheckPreview.value.periode,
+      targetKdtk: storeCheckPreview.value.targetKdtk,
+    });
+    toast.add({
+      severity: 'success',
+      summary: 'Tersimpan',
+      detail: `Data toko ${storeCheckPreview.value.targetKdtk} berhasil diperbarui. Memuat ulang hasil audit...`,
+      life: 3000,
+    });
+    storeCheckDialogVisible.value = false;
+    await runAudit(true);
+  } catch (err) {
+    const msg = err?.response?.data?.message || err.message || 'Gagal menyimpan data toko';
+    toast.add({ severity: 'error', summary: 'Gagal Simpan', detail: msg, life: 5000 });
+  } finally {
+    storeCheckSaving.value = false;
+  }
+};
 
 const statusFilterOptions = computed(() => {
   if (props.type === 'bulanan') {

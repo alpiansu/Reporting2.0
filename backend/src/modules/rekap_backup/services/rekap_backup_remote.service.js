@@ -21,8 +21,9 @@ const BULANAN_FILE_RE = /^([A-Z0-9]{4})(\d{4})\.(IDT|TGAB|TFRC|TREG|IT|G|T)$/;
  * Parse dan filter entry file fisik sesuai naming DTHR / Bulanan
  * dan hanya mengambil file untuk periode yang sedang dicek.
  */
-export function parsePhysicalEntries(entries, { type, periodeInfo }) {
+export function parsePhysicalEntries(entries, { type, periodeInfo, targetKdtk = "" }) {
   const { year, month, yy, yymm, daysInMonth } = periodeInfo;
+  const filterKdtk = String(targetKdtk || "").trim().toUpperCase();
   const parsed = [];
 
   for (const entry of entries) {
@@ -40,8 +41,11 @@ export function parsePhysicalEntries(entries, { type, periodeInfo }) {
       const matchedDay = Number(fileDd);
       if (!matchedDay || matchedDay < 1 || matchedDay > daysInMonth) continue;
 
+      const kdtk = `${HARIAN_PREFIX_TO_KDTK[prefix]}${ext3}`;
+      if (filterKdtk && kdtk !== filterKdtk) continue;
+
       parsed.push({
-        kdtk: `${HARIAN_PREFIX_TO_KDTK[prefix]}${ext3}`,
+        kdtk,
         day: matchedDay,
         tanggal: `${year}-${month}-${fileDd}`,
         name,
@@ -54,6 +58,7 @@ export function parsePhysicalEntries(entries, { type, periodeInfo }) {
 
       const [, kdtk, fileYymm, jenisFile] = m;
       if (fileYymm !== yymm) continue;
+      if (filterKdtk && kdtk !== filterKdtk) continue;
 
       parsed.push({
         kdtk,
@@ -370,25 +375,51 @@ class RekapBackupRemoteService {
       });
   }
 
-  async previewManualCheck({ cabang, type = "harian", periode, method = "FTP", connection = {} }) {
+  async previewManualCheck({ cabang, type = "harian", periode, method = "FTP", connection = {}, targetKdtk = "", useSavedConfig = false }) {
     if (!cabang) throw new Error("Cabang wajib diisi");
     const cab = String(cabang).trim().toUpperCase();
     if (!["harian", "bulanan"].includes(type)) throw new Error("Tipe harus harian atau bulanan");
 
     const periodeInfo = validatePeriode(periode);
-    const cleanMethod = String(method).toUpperCase() === "SSH" ? "SSH" : "FTP";
-    const host = String(connection.host || "").trim();
-    const username = String(connection.username || "").trim();
-    const port = Number(connection.port) || (cleanMethod === "SSH" ? 22 : 21);
-    const os = String(connection.os || "LINUX").toUpperCase();
-    const useSmb = cleanMethod === "SSH" && os === "WINDOWS" && Boolean(connection.useSmb);
-    const smbPath = useSmb ? sanitizeRemotePath(connection.smbPath, "SMB / UNC Path") : "";
-    const smbUsername = useSmb && connection.smbUsername ? String(connection.smbUsername).trim() : "";
-    const remotePath = useSmb ? "" : sanitizeRemotePath(connection.path, "Path Folder Backup");
+    const cleanTargetKdtk = String(targetKdtk || "").trim().toUpperCase();
+
+    let effectiveMethod = method;
+    let effectiveConn = { ...connection };
+    if (useSavedConfig) {
+      const all = await this._readAllConfigs();
+      const saved = all[cab];
+      if (!saved || !saved.host || !saved.username || !saved.passwordEnc) {
+        throw new Error(`Konfigurasi FTP/SSH cabang ${cab} belum tersimpan. Jalankan Cek Mandiri dari tabel utama terlebih dahulu.`);
+      }
+      effectiveMethod = saved.method || "FTP";
+      const savedUseSmb = saved.useSmb !== undefined ? Boolean(saved.useSmb) : Boolean(saved.smbPath);
+      const overridePath = String(connection.path || "").trim();
+      const overrideSmbPath = String(connection.smbPath || "").trim();
+      effectiveConn = {
+        host: saved.host,
+        port: saved.port,
+        username: saved.username,
+        os: saved.os || "LINUX",
+        useSmb: savedUseSmb,
+        smbPath: overrideSmbPath || saved.smbPath || "",
+        smbUsername: saved.smbUsername || "",
+        path: overridePath || (type === "harian" ? saved.pathHarian || "" : saved.pathBulanan || ""),
+      };
+    }
+
+    const cleanMethod = String(effectiveMethod).toUpperCase() === "SSH" ? "SSH" : "FTP";
+    const host = String(effectiveConn.host || "").trim();
+    const username = String(effectiveConn.username || "").trim();
+    const port = Number(effectiveConn.port) || (cleanMethod === "SSH" ? 22 : 21);
+    const os = String(effectiveConn.os || "LINUX").toUpperCase();
+    const useSmb = cleanMethod === "SSH" && os === "WINDOWS" && Boolean(effectiveConn.useSmb);
+    const smbPath = useSmb ? sanitizeRemotePath(effectiveConn.smbPath, "SMB / UNC Path") : "";
+    const smbUsername = useSmb && effectiveConn.smbUsername ? String(effectiveConn.smbUsername).trim() : "";
+    const remotePath = useSmb ? "" : sanitizeRemotePath(effectiveConn.path, "Path Folder Backup");
 
     if (!host || !username) throw new Error("Host/IP dan Username wajib diisi");
 
-    const { password, smbPassword } = await this._resolveCredentials(cab, connection);
+    const { password, smbPassword } = await this._resolveCredentials(cab, effectiveConn);
     if (!password) throw new Error("Password wajib diisi");
 
     // 1. Scan fisik via FTP atau SSH
@@ -407,23 +438,25 @@ class RekapBackupRemoteService {
             smbPassword: useSmb ? smbPassword : "",
           });
 
-    // 2. Simpan konfigurasi koneksi jika scan berhasil agar periode berikutnya tidak perlu input ulang
-    await this._saveSuccessfulConfig(cab, {
-      method: cleanMethod,
-      os,
-      host,
-      port,
-      username,
-      password: connection.password || "",
-      type,
-      remotePath: useSmb ? "" : remotePath,
-      useSmb,
-      smbPath: useSmb ? smbPath : undefined,
-      smbUsername: useSmb ? smbUsername : undefined,
-      smbPassword: useSmb ? (connection.smbPassword || "") : "",
-    });
+    // 2. Simpan konfigurasi koneksi jika scan berhasil (kecuali mode useSavedConfig)
+    if (!useSavedConfig) {
+      await this._saveSuccessfulConfig(cab, {
+        method: cleanMethod,
+        os,
+        host,
+        port,
+        username,
+        password: effectiveConn.password || "",
+        type,
+        remotePath: useSmb ? "" : remotePath,
+        useSmb,
+        smbPath: useSmb ? smbPath : undefined,
+        smbUsername: useSmb ? smbUsername : undefined,
+        smbPassword: useSmb ? (effectiveConn.smbPassword || "") : "",
+      });
+    }
 
-    const physicalFiles = parsePhysicalEntries(rawEntries, { type, periodeInfo });
+    const physicalFiles = parsePhysicalEntries(rawEntries, { type, periodeInfo, targetKdtk: cleanTargetKdtk });
 
     // 3. Ambil data acuan existing dari server (DB Central)
     let sequelize = await resilientDb.getDatabase();
@@ -433,20 +466,21 @@ class RekapBackupRemoteService {
     const actualPath = useSmb ? smbPath : remotePath;
     const sourceMode = cleanMethod === "FTP" ? "FTP" : (useSmb ? "SSH_SMB" : "SSH_LOCAL");
     if (type === "harian") {
-      return await this._buildHarianPreview({ sequelize, cab, periodeInfo, host, actualPath, sourceMode, physicalFiles });
+      return await this._buildHarianPreview({ sequelize, cab, periodeInfo, host, actualPath, sourceMode, targetKdtk: cleanTargetKdtk, physicalFiles });
     }
-    return await this._buildBulananPreview({ sequelize, cab, periodeInfo, host, actualPath, sourceMode, physicalFiles });
+    return await this._buildBulananPreview({ sequelize, cab, periodeInfo, host, actualPath, sourceMode, targetKdtk: cleanTargetKdtk, physicalFiles });
   }
 
-  async _buildHarianPreview({ sequelize, cab, periodeInfo, host, actualPath, sourceMode, physicalFiles }) {
+  async _buildHarianPreview({ sequelize, cab, periodeInfo, host, actualPath, sourceMode, targetKdtk = "", physicalFiles }) {
     const detailTable = `db_edp.backup_harian_${periodeInfo.year}`;
     let serverRows = [];
     try {
+      const kdtkClause = targetKdtk ? "AND kdtk = :targetKdtk" : "";
       const [rows] = await sequelize.query(
         `SELECT kdtk, DATE_FORMAT(tanggal, '%Y-%m-%d') AS tanggal, stat, jml_isi
          FROM ${detailTable}
-         WHERE cabang = :cab AND tanggal LIKE :prd`,
-        { replacements: { cab, prd: `${periodeInfo.periode}%` } },
+         WHERE cabang = :cab AND tanggal LIKE :prd ${kdtkClause}`,
+        { replacements: { cab, prd: `${periodeInfo.periode}%`, ...(targetKdtk ? { targetKdtk } : {}) } },
       );
       serverRows = rows;
     } catch (err) {
@@ -556,12 +590,13 @@ class RekapBackupRemoteService {
       ip: host,
     };
 
-    await this._savePreviewSnapshot(cab, "harian", periodeInfo.yymm, { proposedResume, detailRecords });
+    await this._savePreviewSnapshot(cab, "harian", periodeInfo.yymm, { proposedResume, detailRecords }, targetKdtk);
 
     return {
       cabang: cab,
       type: "harian",
       periode: periodeInfo.periode,
+      targetKdtk: targetKdtk || null,
       host,
       path: actualPath,
       sourceMode,
@@ -580,15 +615,16 @@ class RekapBackupRemoteService {
     };
   }
 
-  async _buildBulananPreview({ sequelize, cab, periodeInfo, host, actualPath, sourceMode, physicalFiles }) {
+  async _buildBulananPreview({ sequelize, cab, periodeInfo, host, actualPath, sourceMode, targetKdtk = "", physicalFiles }) {
     const detailTable = `db_edp.backup_bulanan_${periodeInfo.year}`;
     let serverRows = [];
     try {
+      const kdtkClause = targetKdtk ? "AND kdtk = :targetKdtk" : "";
       const [rows] = await sequelize.query(
         `SELECT kdtk, periode, stat, jml_isi
          FROM ${detailTable}
-         WHERE cabang = :cab AND (periode LIKE :prd1 OR periode LIKE :prd2)`,
-        { replacements: { cab, prd1: `${periodeInfo.periode}%`, prd2: `${periodeInfo.yymm}%` } },
+         WHERE cabang = :cab AND (periode LIKE :prd1 OR periode LIKE :prd2) ${kdtkClause}`,
+        { replacements: { cab, prd1: `${periodeInfo.periode}%`, prd2: `${periodeInfo.yymm}%`, ...(targetKdtk ? { targetKdtk } : {}) } },
       );
       serverRows = rows;
     } catch (err) {
@@ -673,12 +709,13 @@ class RekapBackupRemoteService {
       ip: host,
     };
 
-    await this._savePreviewSnapshot(cab, "bulanan", periodeInfo.yymm, { proposedResume, detailRecords });
+    await this._savePreviewSnapshot(cab, "bulanan", periodeInfo.yymm, { proposedResume, detailRecords }, targetKdtk);
 
     return {
       cabang: cab,
       type: "bulanan",
       periode: periodeInfo.periode,
+      targetKdtk: targetKdtk || null,
       host,
       path: actualPath,
       sourceMode,
@@ -697,22 +734,24 @@ class RekapBackupRemoteService {
     };
   }
 
-  _getPreviewSnapshotPath(cab, type, yymm) {
-    return path.join(stagingService.dataDir, `manual_check_preview_${cab}_${type}_${yymm}.json`);
+  _getPreviewSnapshotPath(cab, type, yymm, targetKdtk = "") {
+    const suffix = targetKdtk ? `_${targetKdtk}` : "";
+    return path.join(stagingService.dataDir, `manual_check_preview_${cab}_${type}_${yymm}${suffix}.json`);
   }
 
-  async _savePreviewSnapshot(cab, type, yymm, payload) {
+  async _savePreviewSnapshot(cab, type, yymm, payload, targetKdtk = "") {
     await fs.mkdir(stagingService.dataDir, { recursive: true });
-    await fs.writeFile(this._getPreviewSnapshotPath(cab, type, yymm), JSON.stringify(payload), "utf-8");
+    await fs.writeFile(this._getPreviewSnapshotPath(cab, type, yymm, targetKdtk), JSON.stringify(payload), "utf-8");
   }
 
-  async commitManualCheck({ cabang, type = "harian", periode }) {
+  async commitManualCheck({ cabang, type = "harian", periode, targetKdtk = "" }) {
     if (!cabang) throw new Error("Cabang wajib diisi");
     const cab = String(cabang).trim().toUpperCase();
     const periodeInfo = validatePeriode(periode);
     if (!["harian", "bulanan"].includes(type)) throw new Error("Tipe tidak valid");
+    const cleanTargetKdtk = String(targetKdtk || "").trim().toUpperCase();
 
-    const snapshotPath = this._getPreviewSnapshotPath(cab, type, periodeInfo.yymm);
+    const snapshotPath = this._getPreviewSnapshotPath(cab, type, periodeInfo.yymm, cleanTargetKdtk);
     let snapshot;
     try {
       snapshot = JSON.parse(await fs.readFile(snapshotPath, "utf-8"));
@@ -764,8 +803,8 @@ class RekapBackupRemoteService {
         );
       }
 
-      // 2. Upsert resume (tidak menghapus data existing)
-      if (type === "harian") {
+      // 2. Upsert resume hanya untuk pengecekan penuh cabang (bukan single-store)
+      if (!cleanTargetKdtk && type === "harian") {
         const tgCols = Array.from({ length: 31 }, (_, i) => `tg${i + 1}`);
         const tgParams = tgCols.map(c => `:${c}`);
         const tgUpdates = tgCols.map(c => `${c} = VALUES(${c})`).join(", ");
@@ -798,7 +837,7 @@ class RekapBackupRemoteService {
             transaction,
           },
         );
-      } else {
+      } else if (!cleanTargetKdtk) {
         await sequelize.query(
           `INSERT INTO db_edp.rekap_backup_bulanan
              (cabang, periode, jenis_file, jml_toko_cek, path, ip, jml_cek, updtime)

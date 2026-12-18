@@ -85,6 +85,17 @@ describe("rekap_backup_remote.service", () => {
     ).rejects.toThrow(/Snapshot hasil pengecekan tidak ditemukan/i);
   });
 
+  test("parsePhysicalEntries filters by targetKdtk when specified", () => {
+    const periodeInfo = validatePeriode("2026-12");
+    const entries = [
+      { name: "HR261201.W75", size: 1024, folder: "" },
+      { name: "FR261202.00E", size: 2048, folder: "" },
+    ];
+    const parsed = parsePhysicalEntries(entries, { type: "harian", periodeInfo, targetKdtk: "TW75" });
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].kdtk).toBe("TW75");
+  });
+
   test("previewManualCheck validates SMB path without requiring local path when useSmb is true", async () => {
     await expect(
       remoteCheckService.previewManualCheck({
@@ -103,5 +114,84 @@ describe("rekap_backup_remote.service", () => {
         },
       }),
     ).rejects.toThrow(/SMB \/ UNC Path wajib diisi/i);
+  });
+
+  test("single-store previewManualCheck (useSavedConfig + path override) and commitManualCheck work end-to-end", async () => {
+    const fs = await import("fs/promises");
+    const path = await import("path");
+    const sshMod = await import("../modules/ceklist-prep-closing/services/ssh_storage.service.js");
+    const cfgMod = await import("../config/index.js");
+
+    // 1. Siapkan config tersimpan sementara untuk G888
+    const cfgPath = path.join(".", "check_configs.json");
+    await fs.writeFile(
+      cfgPath,
+      JSON.stringify({
+        G888: {
+          method: "SSH",
+          os: "WINDOWS",
+          host: "192.168.1.88",
+          port: 22,
+          username: "edp",
+          passwordEnc: encryptSecret("pass123"),
+          useSmb: true,
+          smbPath: "\\\\192.168.1.89\\edp\\2611",
+          smbUsername: "smbuser",
+          smbPasswordEnc: encryptSecret("smbpass"),
+        },
+      }),
+      "utf-8",
+    );
+
+    // 2. Mock hasil scan SSH berisi 2 toko (hanya TW75 yang harus diproses)
+    sshMod.default.executeSshCommand.mockResolvedValueOnce({
+      code: 0,
+      stderr: "",
+      stdout: JSON.stringify([
+        { name: "HR261201.W75", size: 1024, folder: "2612", fullPath: "\\\\192.168.1.89\\edp\\2612\\HR261201.W75" },
+        { name: "FR261201.00E", size: 2048, folder: "2612", fullPath: "\\\\192.168.1.89\\edp\\2612\\FR261201.00E" },
+      ]),
+    });
+
+    const queries = [];
+    const mockSeq = {
+      query: jest.fn(async sql => {
+        queries.push(sql);
+        return [[]];
+      }),
+      transaction: jest.fn(async fn => fn({ id: "tx1" })),
+    };
+    cfgMod.default.resilientDb.getDatabase = async () => mockSeq;
+
+    try {
+      const preview = await remoteCheckService.previewManualCheck({
+        cabang: "G888",
+        type: "harian",
+        periode: "2026-12",
+        targetKdtk: "TW75",
+        useSavedConfig: true,
+        connection: { smbPath: "\\\\192.168.1.89\\edp\\2612" },
+      });
+
+      expect(preview.targetKdtk).toBe("TW75");
+      expect(preview.path).toBe("\\\\192.168.1.89\\edp\\2612");
+      expect(preview.summary.physicalTotal).toBe(1);
+      expect(preview.summary.newCount).toBe(1);
+
+      const committed = await remoteCheckService.commitManualCheck({
+        cabang: "G888",
+        type: "harian",
+        periode: "2026-12",
+        targetKdtk: "TW75",
+      });
+
+      expect(committed.success).toBe(true);
+      expect(committed.upsertedDetails).toBe(1);
+      expect(queries.some(q => q.includes("INSERT INTO db_edp.backup_harian_2026"))).toBe(true);
+      expect(queries.some(q => q.includes("INSERT INTO db_edp.rekap_backup_harian"))).toBe(false);
+    } finally {
+      await fs.unlink(cfgPath).catch(() => {});
+      await fs.unlink(path.join(".", "manual_check_preview_G888_harian_2612_TW75.json")).catch(() => {});
+    }
   });
 });

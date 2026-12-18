@@ -40,4 +40,9 @@ router.post("/audit", rekapBackupController.auditCompleteness);
 router.get("/audit/cache/:cabang/:periode", rekapBackupController.getAuditCache);
 router.get("/audit/export/:cabang/:periode", rekapBackupController.exportAuditExcel);
 
+// Pengecekan Data Mandiri via FTP / SSH
+router.get("/manual-check/config/:cabang", rekapBackupController.getManualCheckConfig);
+router.post("/manual-check/preview", rekapBackupController.previewManualCheck);
+router.post("/manual-check/commit", rekapBackupController.commitManualCheck);
+
 export default router;

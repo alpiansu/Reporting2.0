@@ -71,6 +71,25 @@ class RekapBackupService {
       timeout: 180000,
     });
   }
+
+  async getManualCheckConfig(cabang) {
+    const response = await api.get(`/rekap-backup/manual-check/config/${cabang}`);
+    return response.data;
+  }
+
+  async previewManualCheck(payload) {
+    const response = await api.post("/rekap-backup/manual-check/preview", payload, {
+      timeout: 120000,
+    });
+    return response.data;
+  }
+
+  async commitManualCheck(payload) {
+    const response = await api.post("/rekap-backup/manual-check/commit", payload, {
+      timeout: 120000,
+    });
+    return response.data;
+  }
 }
 
 export default new RekapBackupService();

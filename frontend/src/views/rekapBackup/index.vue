@@ -68,6 +68,7 @@
         :data="summaryData"
         :loading="loading"
         @open-detail="openDialog"
+        @open-manual-check="openManualCheck"
       />
     </div>
 
@@ -76,6 +77,13 @@
       v-model:visible="dialogVisible"
       :cabang="dialogCabang"
       :type="dialogType"
+    />
+
+    <!-- Manual Check Dialog (FTP / SSH) -->
+    <RbManualCheckDialog
+      v-model:visible="manualCheckVisible"
+      :cabang="manualCheckCabang"
+      @saved="handleRefresh"
     />
 
     <!-- Staging Sync Confirmation Dialog -->
@@ -99,6 +107,7 @@ import RbFilterBar         from './components/RbFilterBar.vue';
 import RbMonitoringTable   from './components/RbMonitoringTable.vue';
 import RbStagingSyncDialog from './components/RbStagingSyncDialog.vue';
 import DetailDialog        from './components/DetailDialog.vue';
+import RbManualCheckDialog from './components/RbManualCheckDialog.vue';
 
 const toast = useToast();
 
@@ -153,6 +162,15 @@ const openDialog = (cabang, type) => {
   dialogCabang.value  = cabang;
   dialogType.value    = type;
   dialogVisible.value = true;
+};
+
+// ─── Manual Check Dialog ─────────────────────────────────────────────
+const manualCheckVisible = ref(false);
+const manualCheckCabang  = ref('');
+
+const openManualCheck = (cabang) => {
+  manualCheckCabang.value  = cabang;
+  manualCheckVisible.value = true;
 };
 
 // ─── Staging Sync ────────────────────────────────────────────────────

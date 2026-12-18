@@ -84,15 +84,23 @@
         </template>
       </Column>
 
-      <!-- 2. Aksi (tombol detail, rowspan via styling di paling kiri setelah cabang) -->
-      <Column style="width: 50px; text-align: center;">
+      <!-- 2. Aksi (tombol detail & cek mandiri, rowspan via styling di paling kiri setelah cabang) -->
+      <Column style="width: 90px; text-align: center;">
         <template #body="{ data: row }">
-          <Button
-            icon="pi pi-search-plus"
-            class="p-button-rounded p-button-text p-button-sm detail-btn-fixed"
-            v-tooltip.right="'Lihat History Detail'"
-            @click="$emit('open-detail', row.cabang, activeType)"
-          />
+          <div class="flex align-items-center justify-content-center gap-1">
+            <Button
+              icon="pi pi-search-plus"
+              class="p-button-rounded p-button-text p-button-sm detail-btn-fixed"
+              v-tooltip.right="'Lihat History Detail'"
+              @click="$emit('open-detail', row.cabang, activeType)"
+            />
+            <Button
+              icon="pi pi-server"
+              class="p-button-rounded p-button-text p-button-sm p-button-info"
+              v-tooltip.right="'Cek Data Mandiri (FTP/SSH)'"
+              @click="$emit('open-manual-check', row.cabang)"
+            />
+          </div>
         </template>
       </Column>
 
@@ -170,7 +178,7 @@ const props = defineProps({
   loading: { type: Boolean, default: false },
 });
 
-defineEmits(['open-detail']);
+defineEmits(['open-detail', 'open-manual-check']);
 
 const cabangStore = useCabangStore();
 const getCabangName = (kdcab) => cabangStore.getCabangName(kdcab);

@@ -229,8 +229,8 @@ class RekapBackupStagingService {
       }
 
       // Query from Database for specific cabang (all periods)
-      const queryStr = `SELECT * FROM ${tableName} WHERE cabang = '${cabang}' ORDER BY periode DESC`;
-      const [records] = await sequelize.query(queryStr);
+      const queryStr = `SELECT * FROM ${tableName} WHERE cabang = :cab ORDER BY periode DESC`;
+      const [records] = await sequelize.query(queryStr, { replacements: { cab: cabang } });
 
       // Normalisasi field Date ke format YYYY-MM-DD HH:mm:ss
       // agar tidak tersimpan sebagai string Zulu (ISO 8601) di JSON

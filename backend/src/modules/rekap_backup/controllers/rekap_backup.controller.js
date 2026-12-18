@@ -1,5 +1,6 @@
 import rekapBackupService from "../services/rekap_backup.service.js";
 import stagingService from "../services/rekap_backup_staging.service.js";
+import remoteCheckService from "../services/rekap_backup_remote.service.js";
 import logger from "../../../config/logger.js";
 
 class RekapBackupController {
@@ -260,6 +261,45 @@ class RekapBackupController {
         success: false,
         message: "Gagal mengekspor file Excel audit: " + error.message
       });
+    }
+  }
+
+  async getManualCheckConfig(req, res) {
+    try {
+      const { cabang } = req.params;
+      const data = await remoteCheckService.getBranchConfig(cabang);
+      res.status(200).json({ success: true, data });
+    } catch (error) {
+      logger.error(`Error getManualCheckConfig: ${error.message}`);
+      res.status(400).json({ success: false, message: error.message });
+    }
+  }
+
+  async previewManualCheck(req, res) {
+    try {
+      const data = await remoteCheckService.previewManualCheck(req.body || {});
+      res.status(200).json({
+        success: true,
+        message: "Pengecekan data fisik berhasil. Silakan verifikasi hasil sebelum menyimpan.",
+        data
+      });
+    } catch (error) {
+      logger.error(`Error previewManualCheck: ${error.message}`);
+      res.status(400).json({ success: false, message: error.message });
+    }
+  }
+
+  async commitManualCheck(req, res) {
+    try {
+      const data = await remoteCheckService.commitManualCheck(req.body || {});
+      res.status(200).json({
+        success: true,
+        message: "Data hasil pengecekan berhasil disimpan ke server.",
+        data
+      });
+    } catch (error) {
+      logger.error(`Error commitManualCheck: ${error.message}`);
+      res.status(500).json({ success: false, message: "Gagal menyimpan data: " + error.message });
     }
   }
 }
